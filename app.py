@@ -486,13 +486,6 @@ def login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "clinician":
-                return redirect(url_for("about"))
-            elif role == "lab_staff":
-                return redirect(url_for("home"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
             return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
@@ -575,13 +568,6 @@ def login():
     # Validate next_url to prevent open redirect attacks
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
-
-    if user["role"] == "admin":
-        return redirect(url_for("admin_dashboard"))
-    elif user["role"] == "lab_staff":
-        return redirect(url_for("home"))
-    elif user["role"] == "clinician":
-        return redirect(url_for("about"))
 
     return redirect(url_for("home"))
 
@@ -677,14 +663,7 @@ def change_password():
         if request.is_json:
             return jsonify({"success": True, "message": "Password changed successfully."}), 200
 
-        role = session.get("role")
-        if role == "clinician":
-            return redirect(url_for("about"))
-        elif role == "lab_staff":
-            return redirect(url_for("about"))
-        elif role == "admin":
-            return redirect(url_for("admin_dashboard"))
-        return redirect(url_for("about"))
+        return redirect(url_for("home"))
 
     return render_template("change_password.html")
 
@@ -702,12 +681,7 @@ def admin_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role in ("clinician", "lab_staff"):
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("admin_login.html", next_url=next_url, message=msg)
@@ -819,7 +793,7 @@ def admin_login():
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
 
-    return redirect(url_for("admin_dashboard"))
+    return redirect(url_for("home"))
 
 
 @app.route("/lab/login", methods=["GET", "POST"])
@@ -832,14 +806,7 @@ def lab_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "lab_staff":
-                return redirect(url_for("home"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role == "clinician":
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("lab_login.html", next_url=next_url, message=msg)
@@ -963,14 +930,7 @@ def technician_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "technician":
-                return redirect(url_for("rag_monitor"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role in ("clinician", "lab_staff"):
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("technician_login.html", next_url=next_url, message=msg)
@@ -1082,7 +1042,7 @@ def technician_login():
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
 
-    return redirect(url_for("rag_monitor"))
+    return redirect(url_for("home"))
 
 
 @app.route("/admin/dashboard", methods=["GET"])

@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -23,7 +24,7 @@
 
   <!-- Early Theme Init to avoid FOUC -->
   <script>
-    (function() {
+    (function () {
       const savedTheme = localStorage.getItem('neuromed_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
       document.documentElement.setAttribute('data-theme', savedTheme);
     })();
@@ -89,8 +90,193 @@
     .model-consensus-bar-fill.danger {
       background: var(--danger);
     }
+
+    /* Longitudinal Report Trends & Timeline */
+    .timeline-pills-bar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+
+    .timeline-pill {
+      background: #f1f5f9;
+      border: 1px solid #cbd5e1;
+      border-radius: 9999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      transition: all 0.2s ease;
+    }
+
+    .timeline-pill:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+
+    .timeline-pill.active {
+      background: #4f46e5;
+      border-color: #4338ca;
+      color: white;
+      box-shadow: 0 2px 8px rgba(79, 70, 229, 0.3);
+    }
+
+    .badge-improved {
+      background: #dcfce7;
+      color: #15803d;
+      font-weight: 800;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .badge-worsened {
+      background: #fee2e2;
+      color: #b91c1c;
+      font-weight: 800;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .badge-neutral {
+      background: #f1f5f9;
+      color: #64748b;
+      font-weight: 700;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .longitudinal-table-wrapper {
+      overflow-x: auto;
+      max-width: 100%;
+      -webkit-overflow-scrolling: touch;
+      background: var(--card-bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      position: relative;
+    }
+
+    .longitudinal-table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 13px;
+    }
+
+    .longitudinal-table th {
+      background: var(--table-stripe);
+      color: var(--dark);
+      font-weight: 800;
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 2px solid var(--border);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      white-space: nowrap;
+    }
+
+    .longitudinal-table td {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+      color: var(--text-main);
+      white-space: nowrap;
+    }
+
+    .longitudinal-table tr:hover td {
+      background: var(--table-stripe);
+    }
+
+    .longitudinal-table th:first-child,
+    .longitudinal-table td:first-child {
+      position: sticky;
+      left: 0;
+      background: var(--card-bg, #ffffff);
+      z-index: 2;
+      box-shadow: 2px 0 5px rgba(0, 0, 0, 0.06);
+    }
+
+    .longitudinal-table th:first-child {
+      z-index: 3;
+      background: var(--table-stripe, #f8fafc);
+    }
+
+    .longitudinal-table tr:hover td:first-child {
+      background: var(--table-stripe, #f8fafc);
+    }
+
+    /* Print & PDF Export Media Query */
+    @media print {
+
+      .navbar-custom,
+      .web-action-controls,
+      .web-collapsible-controls,
+      .chat-btn-in-card,
+      .chevron-badge,
+      #chat-toggle,
+      #chat-widget,
+      .pwa-install-btn,
+      .btn-secondary,
+      .btn-prime,
+      footer.footer-custom {
+        display: none !important;
+      }
+
+      body {
+        background: #ffffff !important;
+        color: #000000 !important;
+      }
+
+      .longitudinal-table-wrapper {
+        overflow: visible !important;
+        max-width: 100% !important;
+        border: none !important;
+      }
+
+      .longitudinal-table {
+        width: 100% !important;
+        font-size: 11px !important;
+        page-break-inside: auto;
+      }
+
+      .longitudinal-table tr {
+        page-break-inside: avoid;
+        page-break-after: auto;
+      }
+
+      .longitudinal-table th:first-child,
+      .longitudinal-table td:first-child {
+        position: static !important;
+        box-shadow: none !important;
+      }
+
+      .longitudinal-table th,
+      .longitudinal-table td {
+        padding: 6px 8px !important;
+        border-color: #cbd5e1 !important;
+        white-space: normal !important;
+      }
+    }
   </style>
 </head>
+
 <body>
 
   <!-- NAVBAR -->
@@ -107,20 +293,25 @@
       <ul class="nav-links" id="main-nav-links">
         <li><a class="nav-link-item" href="{{ url_for('home') }}"><i data-lucide="home"></i> Home</a></li>
         {% if current_user.is_authenticated %}
-          {% if current_user.role == 'admin' %}
-          <li><a class="nav-link-item" href="{{ url_for('admin_dashboard') }}"><i data-lucide="sliders"></i> Clinical Governance</a></li>
-          {% endif %}
+        {% if current_user.role == 'admin' %}
+        <li><a class="nav-link-item" href="{{ url_for('admin_dashboard') }}"><i data-lucide="sliders"></i> Clinical
+            Governance</a></li>
         {% endif %}
-        <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
+        {% endif %}
+        <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic
+            Intake</a></li>
         {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
-        <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
-        <li><a class="nav-link-item" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base &amp; Guidelines</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient
+            Registry</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base
+            &amp; Guidelines</a></li>
         {% endif %}
       </ul>
 
       <div class="nav-right-actions">
         <!-- THEME TOGGLE BUTTON -->
-        <button type="button" class="theme-toggle-btn" id="themeToggleBtn" onclick="toggleTheme()" title="Toggle Hospital Dark/Light Mode" aria-label="Toggle theme">
+        <button type="button" class="theme-toggle-btn" id="themeToggleBtn" onclick="toggleTheme()"
+          title="Toggle Hospital Dark/Light Mode" aria-label="Toggle theme">
           <i data-lucide="moon" id="themeIcon"></i>
         </button>
 
@@ -129,7 +320,8 @@
           <i data-lucide="user-check"></i>
           <span>Dr. {{ current_user.username }}</span>
           <span style="opacity: 0.4;">|</span>
-          <span class="role-text">{{ 'Dept. Head' if current_user.role == 'admin' else ('Lab Spec.' if current_user.role == 'lab_staff' else 'Clinician') }}</span>
+          <span class="role-text">{{ 'Dept. Head' if current_user.role == 'admin' else ('Lab Spec.' if current_user.role
+            == 'lab_staff' else 'Clinician') }}</span>
         </span>
         <form method="POST" action="{{ url_for('logout') }}" style="display: inline; margin: 0; padding: 0;">
           <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -164,8 +356,12 @@
     <div class="print-hospital-header">
       <div>
         <div style="font-size: 21px; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
-          <span><i data-lucide="dna" style="width: 20px; height: 20px; display: inline-block; vertical-align: middle;"></i> NeuroMed AI Hospital Clinical Intelligence</span>
-          <span style="font-size: 10px; padding: 2px 7px; background: #e0e7ff; color: #3730a3; border-radius: 4px; font-weight: 800;">CDSS REPORT</span>
+          <span><i data-lucide="dna"
+              style="width: 20px; height: 20px; display: inline-block; vertical-align: middle;"></i> NeuroMed AI
+            Hospital Clinical Intelligence</span>
+          <span
+            style="font-size: 10px; padding: 2px 7px; background: #e0e7ff; color: #3730a3; border-radius: 4px; font-weight: 800;">CDSS
+            REPORT</span>
         </div>
         <div style="font-size: 12px; color: #475569; margin-top: 3px;">
           Certified Clinical Decision Support System — Division of Hepatology &amp; Neurogenetics
@@ -180,10 +376,12 @@
     </div>
 
     <!-- WEB ACTION BAR (BACK NAVIGATION & CERTIFIED PRINT EXPORT) -->
-    <div class="web-action-controls" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px;">
+    <div class="web-action-controls"
+      style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px;">
       <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
         {% if is_historical and patient_id %}
-        <a href="{{ url_for('patient_history_view', patient_id=patient_id) }}" class="btn-secondary" style="font-size: 13px;">
+        <a href="{{ url_for('patient_history_view', patient_id=patient_id) }}" class="btn-secondary"
+          style="font-size: 13px;">
           <i data-lucide="arrow-left"></i> Back to Patient History
         </a>
         {% else %}
@@ -197,40 +395,48 @@
         </a>
         {% endif %}
       </div>
-      
+
       <!-- TASK 4: CERTIFIED PRINT EXPORT BUTTON -->
-      <button onclick="window.print()" class="btn-prime" style="font-size: 13.5px; padding: 10px 22px; font-weight: 700;" title="Print official report or save as hospital PDF">
-        <i data-lucide="printer"></i> Export Certified Clinical Report
+      <button onclick="window.print()" class="btn-prime"
+        style="font-size: 13.5px; padding: 10px 22px; font-weight: 700;"
+        title="Print official report or save as hospital PDF">
+        <i data-lucide="printer"></i> Print Report / Save as PDF
       </button>
     </div>
 
     <!-- PATIENT IDENTIFICATION & CLINICAL METADATA CARD -->
-    <div class="card-glass" id="card-patient-identity" style="margin-bottom: 24px; padding: 22px 26px; border-left: 6px solid var(--primary);">
+    <div class="card-glass" id="card-patient-identity"
+      style="margin-bottom: 24px; padding: 22px 26px; border-left: 6px solid var(--primary);">
       <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
         <div>
           <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px;">
-            <span class="badge-patient-id" style="background: var(--primary-light); color: var(--primary); padding: 4px 10px; border-radius: 6px; font-weight: 800; font-family: monospace; font-size: 13px; letter-spacing: 0.5px;">
+            <span class="badge-patient-id"
+              style="background: var(--primary-light); color: var(--primary); padding: 4px 10px; border-radius: 6px; font-weight: 800; font-family: monospace; font-size: 13px; letter-spacing: 0.5px;">
               {{ patient_id or 'NEUROMED-RECORD' }}
             </span>
             <h2 class="patient-name-heading" style="font-size: 22px; font-weight: 800; color: var(--dark); margin: 0;">
               {{ patient_name or 'Anonymous Patient' }}
             </h2>
             {% if is_historical %}
-            <span class="badge-historical" style="background: var(--warning-bg); color: var(--warning-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
+            <span class="badge-historical"
+              style="background: var(--warning-bg); color: var(--warning-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
               <i data-lucide="archive"></i> Archived Assessment #{{ assessment_id }}
             </span>
             {% elif assessment_id %}
-            <span class="badge-live" style="background: var(--success-bg); color: var(--success-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
+            <span class="badge-live"
+              style="background: var(--success-bg); color: var(--success-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
               <i data-lucide="check-circle-2"></i> Saved Record #{{ assessment_id }}
             </span>
             {% else %}
-            <span class="badge-live" style="background: var(--info-bg); color: var(--info-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
+            <span class="badge-live"
+              style="background: var(--info-bg); color: var(--info-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
               <i data-lucide="sparkles"></i> Live Assessment
             </span>
             {% endif %}
           </div>
           <div style="font-size: 13px; color: var(--text-muted); display: flex; gap: 14px; flex-wrap: wrap;">
-            <span><i data-lucide="calendar"></i> <strong>Assessment Date:</strong> <span class="assessment-date-val">{{ assessment_date or 'Recorded Today' }}</span></span>
+            <span><i data-lucide="calendar"></i> <strong>Assessment Date:</strong> <span class="assessment-date-val">{{
+                assessment_date or 'Recorded Today' }}</span></span>
             {% if data and data.get('Age') %}<span><strong>Age:</strong> {{ data.Age | int }} yrs</span>{% endif %}
             {% if data and data.get('Sex') %}<span><strong>Sex:</strong> {{ data.Sex }}</span>{% endif %}
             {% if data and data.get('Region') %}<span><strong>Region:</strong> {{ data.Region }}</span>{% endif %}
@@ -240,7 +446,8 @@
 
         {% if patient_id and current_user.role in ('admin', 'clinician') %}
         <div class="web-collapsible-controls">
-          <a href="{{ url_for('patient_history_view', patient_id=patient_id) }}" class="btn-secondary" style="font-size: 12px; padding: 7px 14px;">
+          <a href="{{ url_for('patient_history_view', patient_id=patient_id) }}" class="btn-secondary"
+            style="font-size: 12px; padding: 7px 14px;">
             <i data-lucide="history"></i> Full Patient History
           </a>
         </div>
@@ -252,14 +459,16 @@
     <div class="report-header">
       <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 20px;">
         <div>
-          <span style="color: #a5b4fc; font-size: 12px; font-weight: 800; letter-spacing: 1px; text-transform: uppercase;">
+          <span
+            style="color: #a5b4fc; font-size: 12px; font-weight: 800; letter-spacing: 1px; text-transform: uppercase;">
             CLINICAL RISK EVALUATION &amp; DECISION SUPPORT REPORT
           </span>
           <h1 style="font-size: 30px; font-weight: 800; margin-top: 4px; margin-bottom: 8px; letter-spacing: -0.5px;">
             Wilson's Disease Clinical AI Assessment
           </h1>
           <p style="color: #cbd5e1; font-size: 14px;">
-            Synthesized via 4-Model Stacking Ensemble (XGBoost + LogReg + Random Forest + SVM) &amp; SHAP Explainable AI.
+            Synthesized via 4-Model Stacking Ensemble (XGBoost + LogReg + Random Forest + SVM) &amp; SHAP Explainable
+            AI.
           </p>
         </div>
 
@@ -278,15 +487,19 @@
     </div>
 
     <!-- COLLAPSIBLE CONTROLS TOOLBAR -->
-    <div class="web-collapsible-controls" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px;">
-      <span style="font-size: 13px; font-weight: 700; color: var(--text-muted); display: flex; align-items: center; gap: 6px;">
+    <div class="web-collapsible-controls"
+      style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 10px;">
+      <span
+        style="font-size: 13px; font-weight: 700; color: var(--text-muted); display: flex; align-items: center; gap: 6px;">
         <i data-lucide="layers"></i> Interactive Diagnostic Sections:
       </span>
       <div style="display: flex; gap: 8px;">
-        <button type="button" onclick="expandAllCards()" class="btn-secondary" style="padding: 6px 14px; font-size: 12px; border-radius: 20px;">
+        <button type="button" onclick="expandAllCards()" class="btn-secondary"
+          style="padding: 6px 14px; font-size: 12px; border-radius: 20px;">
           <i data-lucide="maximize-2"></i> Expand All
         </button>
-        <button type="button" onclick="collapseAllCards()" class="btn-secondary" style="padding: 6px 14px; font-size: 12px; border-radius: 20px;">
+        <button type="button" onclick="collapseAllCards()" class="btn-secondary"
+          style="padding: 6px 14px; font-size: 12px; border-radius: 20px;">
           <i data-lucide="minimize-2"></i> Collapse All
         </button>
       </div>
@@ -304,121 +517,150 @@
 
       <div class="collapsible-content">
         {% if is_historical %}
-        <div class="integrity-notice" style="background: var(--info-bg); border-left: 4px solid var(--info); padding: 10px 14px; margin-top: 12px; margin-bottom: 8px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
-          <i data-lucide="lock"></i> <strong>Original Assessment Record:</strong> Displaying original stored ensemble prediction, calibrated probability, and constituent model breakdown recorded at assessment time (Model {{ model_version or 'v1.0.0' }}).
+        <div class="integrity-notice"
+          style="background: var(--info-bg); border-left: 4px solid var(--info); padding: 10px 14px; margin-top: 12px; margin-bottom: 8px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
+          <i data-lucide="lock"></i> <strong>Original Assessment Record:</strong> Displaying original stored ensemble
+          prediction, calibrated probability, and constituent model breakdown recorded at assessment time (Model {{
+          model_version or 'v1.0.0' }}).
         </div>
         {% endif %}
 
-        <div style="background: var(--table-stripe); border-left: 4px solid var(--primary); padding: 10px 14px; margin-top: 12px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
-          <i data-lucide="info"></i> <strong>Clinical Distinction &amp; Boundary:</strong> This probability represents statistical pattern alignment from a calibrated machine learning ensemble (<strong>{{ model_version or 'v2.0.0-calibrated' }}</strong>). It is <strong>NOT</strong> a measure of clinical certainty or medical diagnosis. Clinical evaluation is conducted independently below via the validated Leipzig consensus scoring system.
+        <div
+          style="background: var(--table-stripe); border-left: 4px solid var(--primary); padding: 10px 14px; margin-top: 12px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
+          <i data-lucide="info"></i> <strong>Clinical Distinction &amp; Boundary:</strong> This probability represents
+          statistical pattern alignment from a calibrated machine learning ensemble (<strong>{{ model_version or
+            'v2.0.0-calibrated' }}</strong>). It is <strong>NOT</strong> a measure of clinical certainty or medical
+          diagnosis. Clinical evaluation is conducted independently below via the validated Leipzig consensus scoring
+          system.
         </div>
 
         <div class="risk-gauge-container" style="margin-top: 16px;">
-          
+
           <!-- SVG Gauge Circle -->
-          <div style="position: relative; width: 160px; height: 160px; display: flex; align-items: center; justify-content: center; margin: 0 auto;">
+          <div
+            style="position: relative; width: 160px; height: 160px; display: flex; align-items: center; justify-content: center; margin: 0 auto;">
             <svg width="160" height="160" viewBox="0 0 120 120">
               <circle cx="60" cy="60" r="50" fill="none" stroke="var(--border)" stroke-width="10" />
               <circle cx="60" cy="60" r="50" fill="none"
-                      stroke="{% if probability > 0.5 %}#ef4444{% else %}#10b981{% endif %}"
-                      stroke-width="10"
-                      stroke-dasharray="314"
-                      stroke-dashoffset="{{ 314 - (314 * probability) }}"
-                      stroke-linecap="round"
-                      transform="rotate(-90 60 60)"
-                      style="transition: stroke-dashoffset 1s ease-in-out;" />
+                stroke="{% if probability > 0.5 %}#ef4444{% else %}#10b981{% endif %}" stroke-width="10"
+                stroke-dasharray="314" stroke-dashoffset="{{ 314 - (314 * probability) }}" stroke-linecap="round"
+                transform="rotate(-90 60 60)" style="transition: stroke-dashoffset 1s ease-in-out;" />
             </svg>
             <div style="position: absolute; text-align: center;">
-              <span style="font-size: 28px; font-weight: 800; color: var(--dark);">{{ (probability * 100) | round(1) }}%</span>
-              <span style="display: block; font-size: 10px; font-weight: 800; color: var(--text-muted); text-transform: uppercase;">STATISTICAL PROBABILITY</span>
+              <span style="font-size: 28px; font-weight: 800; color: var(--dark);">{{ (probability * 100) | round(1)
+                }}%</span>
+              <span
+                style="display: block; font-size: 10px; font-weight: 800; color: var(--text-muted); text-transform: uppercase;">STATISTICAL
+                PROBABILITY</span>
             </div>
           </div>
 
           <!-- Metric Details -->
           <div style="max-width: 550px;">
-            <div style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap;">
+            <div
+              style="display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap;">
               <h3 style="font-size: 17px; font-weight: 700; color: var(--dark); margin: 0;">
                 Calibrated Stacking Ensemble Analysis
               </h3>
-              <span style="font-size: 11px; font-weight: 800; background: var(--primary-light); color: var(--primary); padding: 3px 8px; border-radius: 4px; font-family: monospace;">
+              <span
+                style="font-size: 11px; font-weight: 800; background: var(--primary-light); color: var(--primary); padding: 3px 8px; border-radius: 4px; font-family: monospace;">
                 MODEL {{ model_version or 'v2.0.0-calibrated' }}
               </span>
             </div>
             <p style="font-size: 13.5px; color: var(--text-muted); margin-bottom: 14px; line-height: 1.6;">
-              The meta-classifier synthesizes predictions from 4 distinct base estimators via logistic meta-regression with RobustScaler and median imputation.
+              The meta-classifier synthesizes predictions from 4 distinct base estimators via logistic meta-regression
+              with RobustScaler and median imputation.
             </p>
 
             <div style="display: flex; gap: 14px; flex-wrap: wrap;">
-              <div style="background: var(--card-bg); padding: 10px 18px; border-radius: 8px; border: 1px solid var(--border);">
-                <span style="font-size: 11px; color: var(--text-muted); font-weight: 700; display: block;">CALIBRATED PROBABILITY</span>
+              <div
+                style="background: var(--card-bg); padding: 10px 18px; border-radius: 8px; border: 1px solid var(--border);">
+                <span style="font-size: 11px; color: var(--text-muted); font-weight: 700; display: block;">CALIBRATED
+                  PROBABILITY</span>
                 <strong style="font-size: 18px; color: var(--dark);">{{ probability }}</strong>
               </div>
 
-              <div style="background: var(--card-bg); padding: 10px 18px; border-radius: 8px; border: 1px solid var(--border);">
-                <span style="font-size: 11px; color: var(--text-muted); font-weight: 700; display: block;">STATISTICAL PATTERN CONVERGENCE</span>
-                <strong style="font-size: 18px; color: {% if probability > 0.8 or probability < 0.2 %}var(--success){% else %}var(--warning){% endif %};">
-                  {% if probability > 0.8 or probability < 0.2 %}Definite Statistical Convergence{% else %}Equivocal Statistical Convergence{% endif %}
-                </strong>
+              <div
+                style="background: var(--card-bg); padding: 10px 18px; border-radius: 8px; border: 1px solid var(--border);">
+                <span style="font-size: 11px; color: var(--text-muted); font-weight: 700; display: block;">STATISTICAL
+                  PATTERN CONVERGENCE</span>
+                <strong
+                  style="font-size: 18px; color: {% if probability > 0.8 or probability < 0.2 %}var(--success){% else %}var(--warning){% endif %};">
+                  {% if probability > 0.8 or probability < 0.2 %}Definite Statistical Convergence{% else %}Equivocal
+                    Statistical Convergence{% endif %} </strong>
               </div>
             </div>
 
             <!-- TASK 4: ENSEMBLE MODEL VOTING BREAKDOWN CARDS -->
             {% if model_breakdown %}
             <div style="margin-top: 18px; padding-top: 14px; border-top: 1px dashed var(--border);">
-              <span style="font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; display: flex; align-items: center; gap: 6px; margin-bottom: 8px;">
+              <span
+                style="font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; display: flex; align-items: center; gap: 6px; margin-bottom: 8px;">
                 <i data-lucide="cpu"></i> Constituent Ensemble Model Breakdown:
               </span>
               <div class="model-consensus-grid">
-                
+
                 <!-- Model 1: XGBoost -->
                 {% if model_breakdown.xgb is not none %}
                 <div class="model-consensus-card top-performer">
-                  <div style="font-size: 10px; color: var(--success-text); font-weight: 800; display: flex; justify-content: space-between;">
+                  <div
+                    style="font-size: 10px; color: var(--success-text); font-weight: 800; display: flex; justify-content: space-between;">
                     <span>1. XGBOOST</span>
                     <span>Trees</span>
                   </div>
-                  <div style="font-size: 18px; font-weight: 800; color: var(--success-text);">{{ [(model_breakdown.xgb or 0), 100.0]|min }}%</div>
+                  <div style="font-size: 18px; font-weight: 800; color: var(--success-text);">{{ [(model_breakdown.xgb
+                    or 0), 100.0]|min }}%</div>
                   <div class="model-consensus-bar-track">
-                    <div class="model-consensus-bar-fill success" style="width: {{ [(model_breakdown.xgb or 0), 100.0]|min }}%;"></div>
+                    <div class="model-consensus-bar-fill success"
+                      style="width: {{ [(model_breakdown.xgb or 0), 100.0]|min }}%;"></div>
                   </div>
                 </div>
                 {% endif %}
 
                 <!-- Model 2: Logistic Regression -->
                 <div class="model-consensus-card">
-                  <div style="font-size: 10px; color: var(--text-muted); font-weight: 800; display: flex; justify-content: space-between;">
+                  <div
+                    style="font-size: 10px; color: var(--text-muted); font-weight: 800; display: flex; justify-content: space-between;">
                     <span>2. LOGREG</span>
                     <span>Linear</span>
                   </div>
-                  <div style="font-size: 18px; font-weight: 800; color: var(--dark);">{{ [(model_breakdown.logreg or 0), 100.0]|min }}%</div>
+                  <div style="font-size: 18px; font-weight: 800; color: var(--dark);">{{ [(model_breakdown.logreg or 0),
+                    100.0]|min }}%</div>
                   <div class="model-consensus-bar-track">
-                    <div class="model-consensus-bar-fill" style="width: {{ [(model_breakdown.logreg or 0), 100.0]|min }}%;"></div>
+                    <div class="model-consensus-bar-fill"
+                      style="width: {{ [(model_breakdown.logreg or 0), 100.0]|min }}%;"></div>
                   </div>
                 </div>
 
                 <!-- Model 3: Random Forest -->
                 {% if model_breakdown.rf is not none %}
                 <div class="model-consensus-card">
-                  <div style="font-size: 10px; color: var(--text-muted); font-weight: 800; display: flex; justify-content: space-between;">
+                  <div
+                    style="font-size: 10px; color: var(--text-muted); font-weight: 800; display: flex; justify-content: space-between;">
                     <span>3. RANDOM FOREST</span>
                     <span>Bagged</span>
                   </div>
-                  <div style="font-size: 18px; font-weight: 800; color: var(--dark);">{{ [(model_breakdown.rf or 0), 100.0]|min }}%</div>
+                  <div style="font-size: 18px; font-weight: 800; color: var(--dark);">{{ [(model_breakdown.rf or 0),
+                    100.0]|min }}%</div>
                   <div class="model-consensus-bar-track">
-                    <div class="model-consensus-bar-fill" style="width: {{ [(model_breakdown.rf or 0), 100.0]|min }}%;"></div>
+                    <div class="model-consensus-bar-fill" style="width: {{ [(model_breakdown.rf or 0), 100.0]|min }}%;">
+                    </div>
                   </div>
                 </div>
                 {% endif %}
 
                 <!-- Model 4: SVM -->
                 <div class="model-consensus-card">
-                  <div style="font-size: 10px; color: var(--text-muted); font-weight: 800; display: flex; justify-content: space-between;">
+                  <div
+                    style="font-size: 10px; color: var(--text-muted); font-weight: 800; display: flex; justify-content: space-between;">
                     <span>4. SVM</span>
                     <span>RBF</span>
                   </div>
-                  <div style="font-size: 18px; font-weight: 800; color: var(--dark);">{{ [(model_breakdown.svm or 0), 100.0]|min }}%</div>
+                  <div style="font-size: 18px; font-weight: 800; color: var(--dark);">{{ [(model_breakdown.svm or 0),
+                    100.0]|min }}%</div>
                   <div class="model-consensus-bar-track">
-                    <div class="model-consensus-bar-fill" style="width: {{ [(model_breakdown.svm or 0), 100.0]|min }}%;"></div>
+                    <div class="model-consensus-bar-fill"
+                      style="width: {{ [(model_breakdown.svm or 0), 100.0]|min }}%;"></div>
                   </div>
                 </div>
 
@@ -434,7 +676,8 @@
 
     <!-- RAG CLINICAL DECISION SUPPORT -->
     {% if clinical_advice %}
-    <div class="card-glass collapsible-card" id="card-rag" style="border-left: 6px solid var(--primary); background: linear-gradient(135deg, var(--card-bg), var(--info-bg));">
+    <div class="card-glass collapsible-card" id="card-rag"
+      style="border-left: 6px solid var(--primary); background: linear-gradient(135deg, var(--card-bg), var(--info-bg));">
       <div class="collapsible-trigger" onclick="toggleCard('card-rag')">
         <h2 class="section-title" style="margin-bottom: 0;">
           <i data-lucide="stethoscope" style="color: var(--primary);"></i>
@@ -442,20 +685,24 @@
         </h2>
         <div style="display: flex; align-items: center; gap: 8px;">
           {% if current_user.role != 'lab_staff' %}
-          <button type="button" onclick="event.stopPropagation(); toggleChat(true);" class="btn-prime chat-btn-in-card" style="padding: 6px 12px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px;">
+          <button type="button" onclick="event.stopPropagation(); toggleChat(true);" class="btn-prime chat-btn-in-card"
+            style="padding: 6px 12px; font-size: 12px; display: inline-flex; align-items: center; gap: 4px;">
             <i data-lucide="message-square"></i> Chat
           </button>
           {% endif %}
-          <span class="chevron-badge"><span class="chevron-arrow">▼</span> <span class="badge-txt">Collapse</span></span>
+          <span class="chevron-badge"><span class="chevron-arrow">▼</span> <span
+              class="badge-txt">Collapse</span></span>
         </div>
       </div>
 
       <div class="collapsible-content">
         <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 16px;">
-          Evidence-based guidance retrieved from Wilson's Disease Clinical Guidelines (AASLD / EASL) via LangChain + ChromaDB vector retrieval.
+          Evidence-based guidance retrieved from Wilson's Disease Clinical Guidelines (AASLD / EASL) via LangChain +
+          ChromaDB vector retrieval.
         </p>
 
-        <div style="background: var(--card-bg); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border); font-size: 14px; line-height: 1.7; color: var(--dark); overflow-x: auto;">
+        <div
+          style="background: var(--card-bg); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border); font-size: 14px; line-height: 1.7; color: var(--dark); overflow-x: auto;">
           <div style="white-space: pre-wrap;">{{ clinical_advice | safe }}</div>
         </div>
       </div>
@@ -474,8 +721,10 @@
 
       <div class="collapsible-content">
         {% if is_historical %}
-        <div class="integrity-notice" style="background: var(--primary-light); border-left: 4px solid var(--primary); padding: 10px 14px; margin-top: 12px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
-          <i data-lucide="info"></i> <strong>Clinical Interpretation Notice:</strong> Clinical status badges and reference comparisons are recalculated from the patient's archived 23 clinical inputs.
+        <div class="integrity-notice"
+          style="background: var(--primary-light); border-left: 4px solid var(--primary); padding: 10px 14px; margin-top: 12px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
+          <i data-lucide="info"></i> <strong>Clinical Interpretation Notice:</strong> Clinical status badges and
+          reference comparisons are <strong>recalculated using the current application logic</strong> from the patient's archived 23 clinical inputs.
         </div>
         {% endif %}
         <p style="font-size: 13.5px; color: var(--text-muted); margin-bottom: 8px;">
@@ -494,25 +743,27 @@
             </thead>
             <tbody>
               {% if clinical_table %}
-                {% for item in clinical_table %}
-                <tr>
-                  <td><strong style="color: var(--dark);">{{ item.label }}</strong></td>
-                  <td><code style="font-size: 14px; color: var(--primary); font-weight: 700;">{{ item.formatted_value }}</code></td>
-                  <td style="color: var(--text-muted); font-size: 13px;">{{ item.reference_boundary }}</td>
-                  <td>
-                    <span class="eval-badge {{ item.badge_class }}">{{ item.badge_text }}</span>
-                  </td>
-                </tr>
-                {% endfor %}
+              {% for item in clinical_table %}
+              <tr>
+                <td><strong style="color: var(--dark);">{{ item.label }}</strong></td>
+                <td><code
+                    style="font-size: 14px; color: var(--primary); font-weight: 700;">{{ item.formatted_value }}</code>
+                </td>
+                <td style="color: var(--text-muted); font-size: 13px;">{{ item.reference_boundary }}</td>
+                <td>
+                  <span class="eval-badge {{ item.badge_class }}">{{ item.badge_text }}</span>
+                </td>
+              </tr>
+              {% endfor %}
               {% else %}
-                {% for key, value in data.items() %}
-                <tr>
-                  <td><strong style="color: var(--dark);">{{ key.replace("_", " ").title() }}</strong></td>
-                  <td><code style="font-size: 14px; color: var(--primary); font-weight: 700;">{{ value }}</code></td>
-                  <td style="color: var(--text-muted); font-size: 13px;">Standard Clinical Metric</td>
-                  <td><span class="eval-badge eval-neutral">Recorded</span></td>
-                </tr>
-                {% endfor %}
+              {% for key, value in data.items() %}
+              <tr>
+                <td><strong style="color: var(--dark);">{{ key.replace("_", " ").title() }}</strong></td>
+                <td><code style="font-size: 14px; color: var(--primary); font-weight: 700;">{{ value }}</code></td>
+                <td style="color: var(--text-muted); font-size: 13px;">Standard Clinical Metric</td>
+                <td><span class="eval-badge eval-neutral">Recorded</span></td>
+              </tr>
+              {% endfor %}
               {% endif %}
             </tbody>
           </table>
@@ -532,36 +783,46 @@
 
       <div class="collapsible-content">
         <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 20px;">
-          
-          <div style="background: var(--table-stripe); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border);">
+
+          <div
+            style="background: var(--table-stripe); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border);">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-              <h4 style="font-size: 15px; font-weight: 700; color: var(--primary); margin: 0; display: flex; align-items: center; gap: 6px;">
+              <h4
+                style="font-size: 15px; font-weight: 700; color: var(--primary); margin: 0; display: flex; align-items: center; gap: 6px;">
                 <i data-lucide="search"></i> Leipzig Scoring Matrix
               </h4>
-              <span style="font-size: 13px; font-weight: 800; background: var(--primary-light); color: var(--primary); padding: 3px 10px; border-radius: 12px;">
+              <span
+                style="font-size: 13px; font-weight: 800; background: var(--primary-light); color: var(--primary); padding: 3px 10px; border-radius: 12px;">
                 {% if is_historical and stored_leipzig_score is not none %}
                 Original Stored Score: {{ stored_leipzig_score }} pts
                 {% else %}
-                Contribution: {{ leipzig_breakdown.total_score if leipzig_breakdown else 0 }} {% if leipzig_breakdown and leipzig_breakdown.total_score == 1 %}point{% else %}points{% endif %}
+                Contribution: {{ leipzig_breakdown.total_score if leipzig_breakdown else 0 }} {% if leipzig_breakdown
+                and leipzig_breakdown.total_score == 1 %}point{% else %}points{% endif %}
                 {% endif %}
               </span>
             </div>
             {% if is_historical %}
-            <div class="integrity-notice" style="background: var(--warning-bg); border-left: 4px solid var(--warning); padding: 10px 14px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--warning-text); line-height: 1.5;">
-              <i data-lucide="alert-triangle"></i> <strong>Calculation Notice:</strong> Total Leipzig score ({% if stored_leipzig_score is not none %}{{ stored_leipzig_score }}{% else %}{{ leipzig_breakdown.total_score if leipzig_breakdown else 0 }}{% endif %} pts) was preserved from the original assessment record.
+            <div class="integrity-notice"
+              style="background: var(--warning-bg); border-left: 4px solid var(--warning); padding: 10px 14px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--warning-text); line-height: 1.5;">
+              <i data-lucide="alert-triangle"></i> <strong>Calculation Notice:</strong> Total Leipzig score ({% if
+              stored_leipzig_score is not none %}{{ stored_leipzig_score }}{% else %}{{ leipzig_breakdown.total_score if
+              leipzig_breakdown else 0 }}{% endif %} pts) was preserved from the original assessment record. The criteria breakdown and physician recommendations below are <strong>recalculated using the current application logic</strong> based on archived clinical inputs.
             </div>
             {% endif %}
-            <p style="font-size: 12px; color: var(--text-muted); margin-top: 4px; margin-bottom: 12px; line-height: 1.4;">
+            <p
+              style="font-size: 12px; color: var(--text-muted); margin-top: 4px; margin-bottom: 12px; line-height: 1.4;">
               Selected available Leipzig criteria calculated from biochemical and clinical findings.
             </p>
-            
+
             {% if leipzig_breakdown %}
-            <ul style="padding-left: 20px; font-size: 13px; color: var(--text-main); line-height: 1.8; margin-bottom: 12px;">
+            <ul
+              style="padding-left: 20px; font-size: 13px; color: var(--text-main); line-height: 1.8; margin-bottom: 12px;">
               {% for crit in leipzig_breakdown.criteria_list %}
               <li>
-                {{ crit.name }}: 
+                {{ crit.name }}:
                 <strong style="color: {% if crit.points > 0 %}#b91c1c{% else %}#15803d{% endif %};">
-                  {% if crit.points == 1 %}+1 point{% elif crit.points > 1 %}+{{ crit.points }} points{% else %}0 points{% endif %}
+                  {% if crit.points == 1 %}+1 point{% elif crit.points > 1 %}+{{ crit.points }} points{% else %}0
+                  points{% endif %}
                 </strong>
                 <span style="color: var(--text-muted); font-size: 12px;">({{ crit.note }})</span>
               </li>
@@ -584,28 +845,220 @@
             {% endif %}
           </div>
 
-          <div style="background: var(--table-stripe); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border);">
-            <h4 style="font-size: 15px; font-weight: 700; color: var(--primary); margin-bottom: 12px; display: flex; align-items: center; gap: 6px;">
+          <div
+            style="background: var(--table-stripe); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border);">
+            <h4
+              style="font-size: 15px; font-weight: 700; color: var(--primary); margin-bottom: 12px; display: flex; align-items: center; gap: 6px;">
               <i data-lucide="list-ordered"></i> Physician Next Steps
             </h4>
             <ul style="padding-left: 20px; font-size: 13px; color: var(--text-main); line-height: 1.8;">
               {% if physician_steps %}
-                {% for step in physician_steps %}
-                <li>{{ step }}</li>
-                {% endfor %}
+              {% for step in physician_steps %}
+              <li>{{ step }}</li>
+              {% endfor %}
               {% else %}
-                <li>Comprehensive specialist hepatology/neurology evaluation.</li>
-                <li>Ophthalmic slit-lamp examination for KF rings.</li>
-                <li>24-hour urinary copper and hepatic laboratory re-testing.</li>
+              <li>Comprehensive specialist hepatology/neurology evaluation.</li>
+              <li>Ophthalmic slit-lamp examination for KF rings.</li>
+              <li>24-hour urinary copper and hepatic laboratory re-testing.</li>
               {% endif %}
             </ul>
-            <div style="margin-top: 14px; background: var(--card-bg); padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); font-size: 11px; color: var(--text-muted); line-height: 1.5;">
-              <i data-lucide="shield-alert"></i> <strong>Clinical Decision Support Note:</strong> All findings and score calculations represent assistive decision support and do not constitute a definitive medical diagnosis. Final diagnosis must be confirmed by a licensed physician.
+            <div
+              style="margin-top: 14px; background: var(--card-bg); padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); font-size: 11px; color: var(--text-muted); line-height: 1.5;">
+              <i data-lucide="shield-alert"></i> <strong>Clinical Decision Support Note:</strong> All findings and score
+              calculations represent assistive decision support and do not constitute a definitive medical diagnosis.
+              Final diagnosis must be confirmed by a licensed physician.
             </div>
           </div>
 
         </div>
       </div>
+    </div>
+
+    <!-- REPORT HISTORY & LONGITUDINAL TRENDS SECTION -->
+    <div class="card-glass collapsible-card" id="card-longitudinal" style="margin-top: 24px;">
+      <div class="collapsible-trigger" onclick="toggleCard('card-longitudinal')">
+        <h2 class="section-title" style="margin-bottom: 0;">
+          <i data-lucide="trending-up" style="color: var(--primary);"></i>
+          <span>Report History &amp; Longitudinal Trends</span>
+          {% if longitudinal_data and longitudinal_data.has_multiple_visits %}
+          <span class="{{ longitudinal_data.overall_badge }}" style="margin-left: 8px; font-size: 11px;">
+            {{ longitudinal_data.overall_trend }}
+          </span>
+          {% endif %}
+        </h2>
+        <span class="chevron-badge"><span class="chevron-arrow">▼</span> <span class="badge-txt">Collapse</span></span>
+      </div>
+
+      <div class="collapsible-content">
+        {% if longitudinal_data and longitudinal_data.visits %}
+        <!-- CHRONOLOGICAL TIMELINE OF ALL VISITS -->
+        <div style="margin-bottom: 16px;">
+          <div
+            style="font-size: 12px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
+            <i data-lucide="calendar" style="width: 14px; height: 14px;"></i> Chronological Test History ({{
+            longitudinal_data.total_visits }} Total Visits for {{ patient_id }})
+          </div>
+          <div class="timeline-pills-bar">
+            {% for v in longitudinal_data.visits %}
+            <a href="{{ url_for('historical_assessment_report', assessment_id=v.record_id) }}"
+              class="timeline-pill {% if v.record_id|string == assessment_id|string %}active{% endif %}"
+              title="View Report for {{ v.header_title }}">
+              <i data-lucide="file-text" style="width: 12px; height: 12px;"></i>
+              <span><strong>{{ v.visit_day_label or v.day_label }}</strong> &bull; {{ v.date }}</span>
+              {% if v.record_id|string == assessment_id|string %}
+              <span
+                style="font-size: 10px; background: rgba(255,255,255,0.25); padding: 1px 6px; border-radius: 9999px;">Current</span>
+              {% endif %}
+            </a>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="timeline-pills-bar">
+          {% for v in longitudinal_data.visits %}
+          <a href="{{ url_for('historical_assessment_report', assessment_id=v.record_id) }}"
+            class="timeline-pill {% if v.record_id|string == assessment_id|string %}active{% endif %}"
+            title="View Report for {{ v.header_title }}">
+            <i data-lucide="file-text" style="width: 12px; height: 12px;"></i>
+            <span><strong>{{ v.day_label }}</strong> &bull; {{ v.date }}</span>
+            {% if v.record_id|string == assessment_id|string %}
+            <span
+              style="font-size: 10px; background: rgba(255,255,255,0.25); padding: 1px 6px; border-radius: 9999px;">Current</span>
+            {% endif %}
+          </a>
+          {% endfor %}
+        </div>
+      </div>
+
+      {% if longitudinal_data.has_multiple_visits %}
+      <!-- TRAJECTORY SYNTHESIS BANNER -->
+      <div
+        style="background: var(--table-stripe); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 14px 18px; margin-bottom: 18px;">
+        <div
+          style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 6px;">
+          <strong style="color: var(--dark); font-size: 13.5px; display: flex; align-items: center; gap: 6px;">
+            <i data-lucide="activity" style="color: var(--primary); width: 15px; height: 15px;"></i>
+            Longitudinal Trajectory Overview
+          </strong>
+          <div style="font-size: 12px; color: var(--text-muted);">
+            Improving Biomarkers: <strong style="color: #15803d;">{{ longitudinal_data.improved_count }}</strong>
+            &bull;
+            Elevated: <strong style="color: #b91c1c;">{{ longitudinal_data.worsened_count }}</strong>
+          </div>
+        </div>
+        <p style="font-size: 13px; color: var(--text-muted); margin: 0; line-height: 1.5;">
+          {{ longitudinal_data.clinical_synthesis }}
+        </p>
+      </div>
+
+      <!-- MULTI-VISIT COMPARISON TABLE -->
+      <div class="longitudinal-table-wrapper">
+        <table class="longitudinal-table">
+          <thead>
+            <tr>
+              <th style="min-width: 170px;">Test Parameter</th>
+              <th style="min-width: 110px;">Reference Range</th>
+              {% for v in longitudinal_data.visits %}
+              <th
+                style="min-width: 110px; {% if v.record_id|string == assessment_id|string %}background: rgba(99, 102, 241, 0.08); color: var(--primary); font-weight: 900;{% endif %}">
+                {{ v.visit_day_label or v.day_label }}<br>
+                <span style="font-size: 10px; font-weight: 600; opacity: 0.8;">{{ v.date }}</span>
+              </th>
+              {% endfor %}
+              <th style="min-width: 140px; text-align: right;">Variation / Trend</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for param in longitudinal_data.parameters %}
+            <tr>
+              <td>
+                <strong style="color: var(--dark);">{{ param.label }}</strong>
+                <span style="display: block; font-size: 11px; color: var(--text-muted);">{{ param.unit }}</span>
+              </td>
+              <td style="font-size: 12px; color: var(--text-muted);">
+                {{ param.reference_range }}
+              </td>
+              {% for val in param.visit_values %}
+              {% set visit_idx = loop.index0 %}
+              {% set is_current_col = (longitudinal_data.visits[visit_idx].record_id|string == assessment_id|string) %}
+              <td
+                style="font-family: monospace; font-size: 13px; font-weight: 700; {% if is_current_col %}background: rgba(99, 102, 241, 0.04); color: var(--primary);{% endif %}">
+                {% if val is not none %}{{ val }}{% else %}<span
+                  style="color: var(--text-muted); font-weight: 400;">—</span>{% endif %}
+              </td>
+              {% endfor %}
+              <td style="text-align: right;">
+                <span class="{{ param.trend_badge }}" style="font-size: 11px;">
+                  {{ param.trend_text }}
+                </span>
+              </td>
+            </tr>
+            {% endfor %}
+            <th style="min-width: 140px; text-align: right;">Variation / Trend</th>
+            </tr>
+            </thead>
+          <tbody>
+            {% for param in longitudinal_data.parameters %}
+            <tr>
+              <td>
+                <strong style="color: var(--dark);">{{ param.label }}</strong>
+                <span style="display: block; font-size: 11px; color: var(--text-muted);">{{ param.unit }}</span>
+              </td>
+              <td style="font-size: 12px; color: var(--text-muted);">
+                {{ param.reference_range }}
+              </td>
+              {% for val in param.visit_values %}
+              {% set visit_idx = loop.index0 %}
+              {% set is_current_col = (longitudinal_data.visits[visit_idx].record_id|string == assessment_id|string)
+              %}
+              <td
+                style="font-family: monospace; font-size: 13px; font-weight: 700; {% if is_current_col %}background: rgba(99, 102, 241, 0.04); color: var(--primary);{% endif %}">
+                {% if val is not none %}{{ val }}{% else %}<span
+                  style="color: var(--text-muted); font-weight: 400;">—</span>{% endif %}
+              </td>
+              {% endfor %}
+              <td style="text-align: right;">
+                <span class="{{ param.trend_badge }}" style="font-size: 11px;">
+                  {{ param.trend_text }}
+                </span>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+
+      <!-- COMPARISON ACTION BAR -->
+      <div style="display: flex; justify-content: flex-end; margin-top: 14px; gap: 10px;">
+        <a href="{{ url_for('patient_compare_view', patient_id=patient_id, type='assessment') }}" class="btn-secondary"
+          style="font-size: 12px; padding: 7px 14px;">
+          <i data-lucide="git-compare"></i> Open Side-by-Side Comparison Matrix
+        </a>
+      </div>
+
+      {% else %}
+      <!-- SINGLE VISIT (BASELINE) EMPTY STATE -->
+      <div
+        style="background: var(--table-stripe); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 18px; text-align: center;">
+        <div style="color: var(--primary); margin-bottom: 6px;"><i data-lucide="calendar-check"
+            style="width: 28px; height: 28px;"></i></div>
+        <strong style="color: var(--dark); font-size: 14px; display: block; margin-bottom: 4px;">Baseline Test (Day 1)
+          Recorded</strong>
+        <p style="font-size: 13px; color: var(--text-muted); margin: 0 auto; max-width: 540px; line-height: 1.5;">
+          This is the initial baseline assessment for patient <strong>{{ patient_name }} ({{ patient_id }})</strong>.
+          When follow-up evaluations (e.g. Day 15, Day 20) are submitted, this section will automatically compute
+          variations, percentage deltas, and therapeutic trends.
+        </p>
+      </div>
+      {% endif %}
+      {% else %}
+      <div
+        style="background: var(--table-stripe); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 18px; text-align: center;">
+        <p style="font-size: 13px; color: var(--text-muted); margin: 0;">
+          No prior longitudinal test records found for this patient.
+        </p>
+      </div>
+      {% endif %}
+    </div>
     </div>
 
     <!-- EXPLAINABLE AI (SHAP WATERFALL PLOT) SECTION -->
@@ -620,23 +1073,30 @@
 
       <div class="collapsible-content">
         <p style="font-size: 13.5px; color: var(--text-muted); margin-bottom: 20px;">
-          SHAP (SHapley Additive exPlanations) Waterfall analysis visualizes how the current patient's clinical markers contributed to the ensemble prediction, shifting risk toward Positive (red, + risk) or Negative (blue, - risk) relative to baseline expectation.
+          SHAP (SHapley Additive exPlanations) Waterfall analysis visualizes how the current patient's clinical markers
+          contributed to the ensemble prediction, shifting risk toward Positive (red, + risk) or Negative (blue, - risk)
+          relative to baseline expectation.
         </p>
 
         <div style="display: flex; flex-direction: column; gap: 20px;">
           {% if shap_waterfall %}
-          <div id="shap-plot-container" style="background: var(--card-bg); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border); overflow-x: auto;">
-            <h3 style="font-size: 15px; font-weight: 700; color: var(--dark); margin-bottom: 12px; display: flex; align-items: center; gap: 6px;">
+          <div id="shap-plot-container"
+            style="background: var(--card-bg); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border); overflow-x: auto;">
+            <h3
+              style="font-size: 15px; font-weight: 700; color: var(--dark); margin-bottom: 12px; display: flex; align-items: center; gap: 6px;">
               <i data-lucide="search"></i> SHAP Waterfall Plot — Patient Feature Attribution
             </h3>
-            <img src="{{ url_for('static', filename=shap_waterfall) }}" alt="SHAP Waterfall Plot" class="shap-plot-img" style="width: 100%; border-radius: 8px;">
+            <img src="{{ url_for('static', filename=shap_waterfall) }}" alt="SHAP Waterfall Plot" class="shap-plot-img"
+              style="width: 100%; border-radius: 8px;">
           </div>
           {% endif %}
 
           {% if not shap_waterfall %}
-          <div style="background: var(--table-stripe); padding: 20px; border-radius: 8px; text-align: center; color: var(--text-muted);">
+          <div
+            style="background: var(--table-stripe); padding: 20px; border-radius: 8px; text-align: center; color: var(--text-muted);">
             {% if is_historical %}
-            SHAP feature attribution waterfall plot was not recorded or is no longer available on disk for this historical assessment.
+            SHAP feature attribution waterfall plot was not recorded or is no longer available on disk for this
+            historical assessment.
             {% else %}
             SHAP feature attribution waterfall plot is generated dynamically during assessment.
             {% endif %}
@@ -647,24 +1107,33 @@
     </div>
 
     <!-- CLINICAL DECISION SUPPORT DISCLAIMER -->
-    <div class="clinical-disclaimer-box" style="margin-top: 24px; padding: 14px 18px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--table-stripe); color: var(--text-muted); font-size: 12px; line-height: 1.6;">
-      <div style="font-weight: 700; color: var(--dark); margin-bottom: 4px; display: flex; align-items: center; gap: 6px;">
-        <i data-lucide="shield-check"></i> <span>Mandatory Clinical Decision Support Notice &amp; Disclaimer</span>
+    <div class="clinical-disclaimer-box"
+      style="margin-top: 24px; padding: 14px 18px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--table-stripe); color: var(--text-muted); font-size: 12px; line-height: 1.6;">
+      <div
+        style="font-weight: 700; color: var(--dark); margin-bottom: 4px; display: flex; align-items: center; gap: 6px;">
+        <i data-lucide="shield-check"></i> <span>Mandatory Clinical Decision Support Notice & Disclaimer</span>
       </div>
       <div>
-        NeuroMed AI is an assistive clinical decision-support tool, <strong>not a confirmed medical diagnosis or diagnostic device</strong>. Predictions, probability metrics, and criteria breakdowns must be evaluated in context by a qualified, licensed clinician. Definitive diagnosis of Wilson's Disease requires comprehensive specialist hepatology/neurology evaluation, complete Leipzig scoring, ophthalmic slit-lamp examination for Kayser-Fleischer rings, 24-hour urinary copper testing, and genetic/biochemical confirmation.
+        NeuroMed AI is an assistive clinical decision-support tool, <strong>not a confirmed medical diagnosis or
+          diagnostic device</strong>. Predictions, probability metrics, and criteria breakdowns must be evaluated in
+        context by a qualified, licensed clinician. Definitive diagnosis of Wilson's Disease requires comprehensive
+        specialist hepatology/neurology evaluation, complete Leipzig scoring, ophthalmic slit-lamp examination for
+        Kayser-Fleischer rings, 24-hour urinary copper testing, and genetic/biochemical confirmation.
       </div>
     </div>
 
     <!-- ATTENDING PHYSICIAN SIGNATURE BLOCK (PRINT ONLY) -->
     <div class="doctor-signature-block">
       <div style="width: 48%;">
-        <div style="font-weight: 700; font-size: 12px; margin-bottom: 40px; color: #0f172a;">Attending Clinician Review &amp; Order:</div>
+        <div style="font-weight: 700; font-size: 12px; margin-bottom: 40px; color: #0f172a;">Attending Clinician Review
+          &amp; Order:</div>
         <div style="border-bottom: 1.5px solid #0f172a; width: 85%;"></div>
-        <div style="font-size: 11px; color: #475569; margin-top: 5px;">MD / DO Signature &amp; License / NPI Number</div>
+        <div style="font-size: 11px; color: #475569; margin-top: 5px;">MD / DO Signature &amp; License / NPI Number
+        </div>
       </div>
       <div style="width: 48%; text-align: right;">
-        <div style="font-weight: 700; font-size: 12px; margin-bottom: 40px; color: #0f172a;">Verification Date &amp; Clinical Stamp:</div>
+        <div style="font-weight: 700; font-size: 12px; margin-bottom: 40px; color: #0f172a;">Verification Date &amp;
+          Clinical Stamp:</div>
         <div style="border-bottom: 1.5px solid #0f172a; width: 85%; margin-left: auto;"></div>
         <div style="font-size: 11px; color: #475569; margin-top: 5px;">Division of Hepatology / Movement Disorders</div>
       </div>
@@ -679,41 +1148,59 @@
 
   {% if current_user.role != 'lab_staff' %}
   <!-- PROMINENT FLOATING RAG CHATBOT WIDGET -->
-  <div id="chat-toggle" onclick="toggleChat()" style="position: fixed; bottom: 30px; right: 30px; background: linear-gradient(135deg, #4f46e5, #0ea5e9); color: white; border-radius: 50%; width: 66px; height: 66px; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 10px 28px rgba(79, 70, 229, 0.5); font-size: 28px; z-index: 10000; border: 3px solid #ffffff; transition: transform 0.2s ease;">
+  <div id="chat-toggle" onclick="toggleChat()"
+    style="position: fixed; bottom: 30px; right: 30px; background: linear-gradient(135deg, #4f46e5, #0ea5e9); color: white; border-radius: 50%; width: 66px; height: 66px; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 10px 28px rgba(79, 70, 229, 0.5); font-size: 28px; z-index: 10000; border: 3px solid #ffffff; transition: transform 0.2s ease;">
     <i data-lucide="message-square"></i>
   </div>
 
   <style>
     @keyframes popupSlideIn {
-      from { opacity: 0; transform: translateY(30px) scale(0.95); }
-      to { opacity: 1; transform: translateY(0); }
+      from {
+        opacity: 0;
+        transform: translateY(30px) scale(0.95);
+      }
+
+      to {
+        opacity: 1;
+        transform: translateY(0);
+      }
     }
   </style>
 
-  <div id="chat-widget" style="display: flex; position: fixed; bottom: 110px; right: 30px; width: 420px; height: 550px; background: var(--card-bg); border-radius: 20px; box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25); border: 1px solid var(--border); flex-direction: column; overflow: hidden; z-index: 10000; font-family: inherit; animation: popupSlideIn 0.35s cubic-bezier(0.16, 1, 0.3, 1);">
-    
+  <div id="chat-widget"
+    style="display: flex; position: fixed; bottom: 110px; right: 30px; width: 420px; height: 550px; background: var(--card-bg); border-radius: 20px; box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25); border: 1px solid var(--border); flex-direction: column; overflow: hidden; z-index: 10000; font-family: inherit; animation: popupSlideIn 0.35s cubic-bezier(0.16, 1, 0.3, 1);">
+
     <!-- CHAT HEADER -->
-    <div style="background: linear-gradient(135deg, #0f172a, #1e1b4b); color: white; padding: 14px 18px; font-weight: 800; font-size: 15px; display: flex; justify-content: space-between; align-items: center;">
+    <div
+      style="background: linear-gradient(135deg, #0f172a, #1e1b4b); color: white; padding: 14px 18px; font-weight: 800; font-size: 15px; display: flex; justify-content: space-between; align-items: center;">
       <div style="display: flex; align-items: center; gap: 8px;">
         <i data-lucide="bot"></i>
         <span>NeuroMed Clinical Knowledge Copilot | Validated against AASLD &amp; EASL Literature</span>
       </div>
       <div style="display: flex; align-items: center; gap: 8px;">
-        <button id="sessions-toggle-btn" type="button" onclick="toggleSessionsDrawer()" title="View Consultation History & New Chat" style="background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.28); color: white; border-radius: 12px; padding: 4px 10px; font-size: 11px; cursor: pointer; display: flex; align-items: center; gap: 4px; font-weight: 700; transition: all 0.2s ease;">
+        <button id="sessions-toggle-btn" type="button" onclick="toggleSessionsDrawer()"
+          title="View Consultation History & New Chat"
+          style="background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.28); color: white; border-radius: 12px; padding: 4px 10px; font-size: 11px; cursor: pointer; display: flex; align-items: center; gap: 4px; font-weight: 700; transition: all 0.2s ease;">
           <i data-lucide="history"></i> <span>History</span>
         </button>
-        <button id="tts-toggle-btn" type="button" onclick="toggleAutoTTS()" title="Auto Voice Output" style="background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.28); color: white; border-radius: 12px; padding: 4px 10px; font-size: 11px; cursor: pointer; display: flex; align-items: center; gap: 5px; font-weight: 700; transition: all 0.2s ease;">
-          <span id="tts-icon"><i data-lucide="volume-2" style="width: 14px; height: 14px;"></i></span> <span id="tts-label">Voice: ON</span>
+        <button id="tts-toggle-btn" type="button" onclick="toggleAutoTTS()" title="Auto Voice Output"
+          style="background: rgba(255,255,255,0.18); border: 1px solid rgba(255,255,255,0.28); color: white; border-radius: 12px; padding: 4px 10px; font-size: 11px; cursor: pointer; display: flex; align-items: center; gap: 5px; font-weight: 700; transition: all 0.2s ease;">
+          <span id="tts-icon"><i data-lucide="volume-2" style="width: 14px; height: 14px;"></i></span> <span
+            id="tts-label">Voice: ON</span>
         </button>
-        <span onclick="toggleChat(false)" style="cursor: pointer; font-size: 18px; opacity: 0.8; padding: 2px 6px;" title="Minimize Chat">&times;</span>
+        <span onclick="toggleChat(false)" style="cursor: pointer; font-size: 18px; opacity: 0.8; padding: 2px 6px;"
+          title="Minimize Chat">&times;</span>
       </div>
     </div>
 
     <!-- CHAT SESSIONS DRAWER -->
-    <div id="chat-sessions-panel" style="display: none; background: var(--table-stripe); border-bottom: 2px solid var(--border); max-height: 200px; overflow-y: auto; padding: 12px; flex-shrink: 0;">
+    <div id="chat-sessions-panel"
+      style="display: none; background: var(--table-stripe); border-bottom: 2px solid var(--border); max-height: 200px; overflow-y: auto; padding: 12px; flex-shrink: 0;">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
         <span style="font-size: 12px; font-weight: 800; color: var(--dark);">Consultation Sessions</span>
-        <button type="button" onclick="startNewChatSession()" style="background: var(--primary); color: white; border: none; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer;">+ New Chat</button>
+        <button type="button" onclick="startNewChatSession()"
+          style="background: var(--primary); color: white; border: none; border-radius: 6px; padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer;">+
+          New Chat</button>
       </div>
       <div id="chat-sessions-list" style="display: flex; flex-direction: column; gap: 6px;">
         <span style="font-size: 11px; color: var(--text-muted); font-style: italic;">Loading sessions...</span>
@@ -721,33 +1208,55 @@
     </div>
 
     <!-- QUICK QUESTION SUGGESTION CHIPS -->
-    <div style="background: var(--table-stripe); padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; overflow-x: auto; white-space: nowrap;">
-      <span onclick="sendQuickChip('Dietary Copper Restrictions (EASL Consensus)')" style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i data-lucide="utensils" style="width: 12px; height: 12px;"></i> Dietary Copper Restrictions (EASL)</span>
-      <span onclick="sendQuickChip('First-Line Chelation Protocols (D-Penicillamine vs. Trientine)')" style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i data-lucide="pill" style="width: 12px; height: 12px;"></i> Chelation Protocols (AASLD)</span>
-      <span onclick="sendQuickChip('Leipzig Scoring Interpretation Criteria')" style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i data-lucide="clipboard-check" style="width: 12px; height: 12px;"></i> Leipzig Scoring Criteria</span>
-      <span onclick="sendQuickChip('What does the {{ (probability * 100)|round(1) }}% risk score indicate for this patient profile?')" style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i data-lucide="activity" style="width: 12px; height: 12px;"></i> Explain {{ (probability * 100)|round(1) }}% Risk</span>
-      <span onclick="sendQuickChip('Diagnostic interpretation of Ceruloplasmin and Free Serum Copper levels')" style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i data-lucide="test-tube-2" style="width: 12px; height: 12px;"></i> Copper Kinetics Guidance</span>
+    <div
+      style="background: var(--table-stripe); padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; overflow-x: auto; white-space: nowrap;">
+      <span onclick="sendQuickChip('Dietary Copper Restrictions (EASL Consensus)')"
+        style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
+          data-lucide="utensils" style="width: 12px; height: 12px;"></i> Dietary Copper Restrictions (EASL)</span>
+      <span onclick="sendQuickChip('First-Line Chelation Protocols (D-Penicillamine vs. Trientine)')"
+        style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
+          data-lucide="pill" style="width: 12px; height: 12px;"></i> Chelation Protocols (AASLD)</span>
+      <span onclick="sendQuickChip('Leipzig Scoring Interpretation Criteria')"
+        style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
+          data-lucide="clipboard-check" style="width: 12px; height: 12px;"></i> Leipzig Scoring Criteria</span>
+      <span
+        onclick="sendQuickChip('What does the {{ (probability * 100)|round(1) }}% risk score indicate for this patient profile?')"
+        style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
+          data-lucide="activity" style="width: 12px; height: 12px;"></i> Explain {{ (probability * 100)|round(1) }}%
+        Risk</span>
+      <span onclick="sendQuickChip('Diagnostic interpretation of Ceruloplasmin and Free Serum Copper levels')"
+        style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
+          data-lucide="test-tube-2" style="width: 12px; height: 12px;"></i> Copper Kinetics Guidance</span>
     </div>
 
     <!-- CHAT MESSAGES CONTAINER -->
-    <div id="chat-messages" style="flex: 1; padding: 18px; overflow-y: auto; background: var(--table-stripe); display: flex; flex-direction: column; gap: 12px; font-size: 13px;">
-      <div style="background: var(--primary-light); padding: 12px 16px; border-radius: 14px; max-width: 88%; align-self: flex-start; color: var(--primary); line-height: 1.5; font-weight: 500;">
-        Hello! I am your NeuroMed Clinical Knowledge Copilot. Ask any question regarding Wilson's Disease diagnosis, AASLD/EASL chelation protocols, or dietary copper management.
+    <div id="chat-messages"
+      style="flex: 1; padding: 18px; overflow-y: auto; background: var(--table-stripe); display: flex; flex-direction: column; gap: 12px; font-size: 13px;">
+      <div
+        style="background: var(--primary-light); padding: 12px 16px; border-radius: 14px; max-width: 88%; align-self: flex-start; color: var(--primary); line-height: 1.5; font-weight: 500;">
+        Hello! I am your NeuroMed Clinical Knowledge Copilot. Ask any question regarding Wilson's Disease diagnosis,
+        AASLD/EASL chelation protocols, or dietary copper management.
       </div>
     </div>
 
     <!-- MIC LISTENING STATUS BAR -->
-    <div id="mic-status-bar" style="display: none; background: var(--danger-bg); color: var(--danger-text); padding: 6px 14px; font-size: 11px; font-weight: 700; text-align: center; border-top: 1px solid var(--danger-border);">
+    <div id="mic-status-bar"
+      style="display: none; background: var(--danger-bg); color: var(--danger-text); padding: 6px 14px; font-size: 11px; font-weight: 700; text-align: center; border-top: 1px solid var(--danger-border);">
       [RECORDING ACTIVE] Listening to clinical inquiry... Speak clearly. Tap microphone to complete.
     </div>
 
     <!-- CHAT INPUT -->
-    <div style="padding: 10px 12px; background: var(--card-bg); border-top: 1px solid var(--border); display: flex; gap: 6px; align-items: center;">
-      <button id="mic-btn" type="button" onclick="toggleVoiceInput()" title="Speak your query (Voice Input)" style="background: var(--table-stripe); color: var(--primary); border: 1px solid var(--border); width: 42px; height: 42px; border-radius: 10px; cursor: pointer; font-size: 18px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; transition: all 0.2s ease;">
+    <div
+      style="padding: 10px 12px; background: var(--card-bg); border-top: 1px solid var(--border); display: flex; gap: 6px; align-items: center;">
+      <button id="mic-btn" type="button" onclick="toggleVoiceInput()" title="Speak your query (Voice Input)"
+        style="background: var(--table-stripe); color: var(--primary); border: 1px solid var(--border); width: 42px; height: 42px; border-radius: 10px; cursor: pointer; font-size: 18px; display: flex; align-items: center; justify-content: center; flex-shrink: 0; transition: all 0.2s ease;">
         <span id="mic-icon"><i data-lucide="mic" style="width: 18px; height: 18px;"></i></span>
       </button>
-      <input type="text" id="chat-input" placeholder="Type or speak a clinical query..." onkeypress="handleKeyPress(event)" style="flex: 1; padding: 11px 14px; border: 1px solid var(--border); border-radius: 10px; outline: none; font-size: 13px; background: var(--input-bg); color: var(--text-bright);">
-      <button id="send-btn" onclick="sendChatMessage()" style="background: var(--primary); color: white; border: none; padding: 11px 16px; border-radius: 10px; cursor: pointer; font-weight: 700; font-size: 13px; flex-shrink: 0;">Send</button>
+      <input type="text" id="chat-input" placeholder="Type or speak a clinical query..."
+        onkeypress="handleKeyPress(event)"
+        style="flex: 1; padding: 11px 14px; border: 1px solid var(--border); border-radius: 10px; outline: none; font-size: 13px; background: var(--input-bg); color: var(--text-bright);">
+      <button id="send-btn" onclick="sendChatMessage()"
+        style="background: var(--primary); color: white; border: none; padding: 11px 16px; border-radius: 10px; cursor: pointer; font-weight: 700; font-size: 13px; flex-shrink: 0;">Send</button>
     </div>
   </div>
   {% endif %}
@@ -814,9 +1323,9 @@
     // Contextual Patient Report Data for RAG Chatbot
     window.CURRENT_PATIENT_REPORT = {
       prediction: "{{ prediction_text }}",
-      probability: {{ (probability * 100)|round(1) }},
-      data: {{ data|tojson }},
-      model_breakdown: {{ model_breakdown|tojson if model_breakdown else {} }}
+      probability: {{ (probability * 100) | round(1) }},
+      data: {{ data | tojson }},
+      model_breakdown: {{ model_breakdown | tojson if model_breakdown else {} }}
     };
 
     {% if current_user.role != 'lab_staff' %}
@@ -893,7 +1402,7 @@
       rec.continuous = false;
       rec.maxAlternatives = 1;
 
-      rec.onstart = function() {
+      rec.onstart = function () {
         isListening = true;
         const micBtn = document.getElementById('mic-btn');
         const micStatus = document.getElementById('mic-status-bar');
@@ -905,7 +1414,7 @@
         if (micStatus) micStatus.style.display = 'block';
       };
 
-      rec.onresult = function(event) {
+      rec.onresult = function (event) {
         const transcript = event.results[0][0].transcript;
         const input = document.getElementById('chat-input');
         if (input) {
@@ -914,12 +1423,12 @@
         }
       };
 
-      rec.onerror = function(event) {
+      rec.onerror = function (event) {
         console.warn("Speech recognition error:", event.error);
         stopVoiceInput();
       };
 
-      rec.onend = function() {
+      rec.onend = function () {
         stopVoiceInput();
       };
 
@@ -1126,7 +1635,7 @@
 
       const messagesContainer = document.getElementById('chat-messages');
       if (!messagesContainer) return;
-      
+
       const userDiv = document.createElement('div');
       userDiv.style.cssText = 'background: var(--primary); color: white; padding: 10px 14px; border-radius: 12px; max-width: 85%; align-self: flex-end; font-weight: 500;';
       userDiv.innerText = message;
@@ -1153,7 +1662,7 @@
 
         const response = await fetch('/api/chat', {
           method: 'POST',
-          headers: { 
+          headers: {
             'Content-Type': 'application/json',
             'X-CSRFToken': '{{ csrf_token() }}'
           },
@@ -1179,7 +1688,7 @@
 
         const botDiv = document.createElement('div');
         botDiv.style.cssText = 'background: var(--primary-light); color: var(--dark); padding: 12px 14px; border-radius: 14px; max-width: 88%; align-self: flex-start; line-height: 1.5; font-size: 13px;';
-        
+
         const textNode = document.createElement('div');
         textNode.style.cssText = 'white-space: pre-wrap;';
         const cleanResponse = formatBotResponse(data.response || "No response received.");
@@ -1190,7 +1699,7 @@
 
         const actionRow = document.createElement('div');
         actionRow.style.cssText = 'display: flex; justify-content: flex-end; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 5px;';
-        
+
         const speakBtn = document.createElement('button');
         speakBtn.type = 'button';
         speakBtn.style.cssText = 'background: var(--card-bg); border: 1px solid var(--border); color: var(--primary); font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 4px;';
@@ -1221,9 +1730,10 @@
       messagesContainer.scrollTop = messagesContainer.scrollHeight;
     }
     {% else %}
-    function toggleChat() {}
+    function toggleChat() { }
     {% endif %}
   </script>
 
 </body>
+
 </html>

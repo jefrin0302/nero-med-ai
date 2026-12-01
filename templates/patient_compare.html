@@ -114,9 +114,16 @@
       box-shadow: var(--shadow-sm);
       margin-bottom: 24px;
     }
+    .matrix-table-wrapper {
+      overflow-x: auto;
+      max-width: 100%;
+      -webkit-overflow-scrolling: touch;
+      position: relative;
+    }
     .matrix-table {
       width: 100%;
-      border-collapse: collapse;
+      border-collapse: separate;
+      border-spacing: 0;
       font-size: 13.5px;
     }
     .matrix-table th {
@@ -129,14 +136,31 @@
       font-size: 11.5px;
       text-transform: uppercase;
       letter-spacing: 0.5px;
+      white-space: nowrap;
     }
     .matrix-table td {
       padding: 12px 16px;
       border-bottom: 1px solid #f1f5f9;
       vertical-align: middle;
       color: #334155;
+      white-space: nowrap;
     }
-    .matrix-table tr:hover {
+    .matrix-table tr:hover td {
+      background: #f8fafc;
+    }
+    .matrix-table th:first-child,
+    .matrix-table td:first-child {
+      position: sticky;
+      left: 0;
+      background: white;
+      z-index: 2;
+      box-shadow: 2px 0 5px rgba(0, 0, 0, 0.05);
+    }
+    .matrix-table th:first-child {
+      z-index: 3;
+      background: #f8fafc;
+    }
+    .matrix-table tr:hover td:first-child {
       background: #f8fafc;
     }
 
@@ -158,6 +182,30 @@
       .matrix-table-card {
         border: none !important;
         box-shadow: none !important;
+      }
+      .matrix-table-wrapper {
+        overflow: visible !important;
+        max-width: 100% !important;
+      }
+      .matrix-table {
+        width: 100% !important;
+        font-size: 11px !important;
+        page-break-inside: auto;
+      }
+      .matrix-table tr {
+        page-break-inside: avoid;
+        page-break-after: auto;
+      }
+      .matrix-table th:first-child,
+      .matrix-table td:first-child {
+        position: static !important;
+        box-shadow: none !important;
+      }
+      .matrix-table th,
+      .matrix-table td {
+        padding: 6px 8px !important;
+        border-color: #cbd5e1 !important;
+        white-space: normal !important;
       }
     }
   </style>
@@ -389,6 +437,67 @@
         {{ comparison.clinical_synthesis }}
       </p>
     </div>
+
+    {% if longitudinal_series and longitudinal_series.total_visits >= 3 %}
+    <!-- COMPLETE LONGITUDINAL MULTI-VISIT MATRIX (ALL VISITS: DAY 1 vs DAY 15 vs DAY 20...) -->
+    <div class="matrix-table-card" style="margin-bottom: 28px;">
+      <div style="padding: 18px 20px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+        <div>
+          <h2 style="font-size: 16px; font-weight: 800; color: var(--dark); margin: 0; display: flex; align-items: center; gap: 8px;">
+            <i data-lucide="layers" style="width: 16px; height: 16px; color: var(--primary);"></i>
+            Full Multi-Visit Longitudinal Trajectory ({{ longitudinal_series.total_visits }} Recorded Visits)
+          </h2>
+          <span style="font-size: 12px; color: #64748b;">
+            Comprehensive side-by-side progression tracking across all patient appointments
+          </span>
+        </div>
+        <span class="{{ longitudinal_series.overall_badge }}">
+          {{ longitudinal_series.overall_trend }}
+        </span>
+      </div>
+
+      <div class="matrix-table-wrapper">
+      <table class="matrix-table">
+        <thead>
+          <tr>
+            <th>Clinical Parameter</th>
+            <th>Reference</th>
+            {% for v in longitudinal_series.visits %}
+            <th style="min-width: 110px;">
+              {{ v.visit_day_label or v.day_label }}<br>
+              <span style="font-size: 10px; font-weight: 600; opacity: 0.8;">{{ v.date }}</span>
+            </th>
+            {% endfor %}
+            <th style="text-align: right;">Latest Variation / Trend</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for param in longitudinal_series.parameters %}
+          <tr>
+            <td>
+              <strong>{{ param.label }}</strong>
+              <div style="font-size: 11px; color: #94a3b8;">{{ param.unit }}</div>
+            </td>
+            <td style="font-size: 12px; color: #64748b;">
+              {{ param.reference_range }}
+            </td>
+            {% for val in param.visit_values %}
+            <td class="val-cell">
+              {% if val is not none %}{{ val }}{% else %}<span style="color: #94a3b8; font-weight: 400;">—</span>{% endif %}
+            </td>
+            {% endfor %}
+            <td style="text-align: right;">
+              <span class="{{ param.trend_badge }}" style="font-size: 11px;">
+                {{ param.trend_text }}
+              </span>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      </div>
+    </div>
+    {% endif %}
 
     <!-- SIDE-BY-SIDE MATRIX TABLE -->
     <div class="matrix-table-card">

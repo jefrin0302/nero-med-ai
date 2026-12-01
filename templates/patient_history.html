@@ -117,6 +117,146 @@
       font-size: 11px;
       display: inline-block;
     }
+    .badge-improved {
+      background: #dcfce7;
+      color: #15803d;
+      font-weight: 800;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .badge-worsened {
+      background: #fee2e2;
+      color: #b91c1c;
+      font-weight: 800;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .badge-neutral {
+      background: #f1f5f9;
+      color: #64748b;
+      font-weight: 700;
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 9999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .timeline-pills-bar {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+    .timeline-pill {
+      background: #f8fafc;
+      border: 1px solid #cbd5e1;
+      border-radius: 9999px;
+      padding: 6px 14px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #334155;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+      transition: all 0.2s ease;
+    }
+    .timeline-pill:hover {
+      background: #e2e8f0;
+      color: #0f172a;
+    }
+    .longitudinal-table-wrapper {
+      overflow-x: auto;
+      max-width: 100%;
+      -webkit-overflow-scrolling: touch;
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      position: relative;
+    }
+    .longitudinal-table {
+      width: 100%;
+      border-collapse: separate;
+      border-spacing: 0;
+      font-size: 13px;
+    }
+    .longitudinal-table th {
+      background: #f8fafc;
+      color: #0f172a;
+      font-weight: 800;
+      text-align: left;
+      padding: 12px 14px;
+      border-bottom: 2px solid #e2e8f0;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      white-space: nowrap;
+    }
+    .longitudinal-table td {
+      padding: 10px 14px;
+      border-bottom: 1px solid #f1f5f9;
+      vertical-align: middle;
+      color: #334155;
+      white-space: nowrap;
+    }
+    .longitudinal-table tr:hover td {
+      background: #f8fafc;
+    }
+    .longitudinal-table th:first-child,
+    .longitudinal-table td:first-child {
+      position: sticky;
+      left: 0;
+      background: #ffffff;
+      z-index: 2;
+      box-shadow: 2px 0 5px rgba(0, 0, 0, 0.05);
+    }
+    .longitudinal-table th:first-child {
+      z-index: 3;
+      background: #f8fafc;
+    }
+    .longitudinal-table tr:hover td:first-child {
+      background: #f8fafc;
+    }
+
+    @media print {
+      .navbar-custom, .filter-toolbar, .btn-action, .footer-custom {
+        display: none !important;
+      }
+      .longitudinal-table-wrapper {
+        overflow: visible !important;
+        max-width: 100% !important;
+        border: none !important;
+      }
+      .longitudinal-table {
+        width: 100% !important;
+        font-size: 11px !important;
+        page-break-inside: auto;
+      }
+      .longitudinal-table tr {
+        page-break-inside: avoid;
+        page-break-after: auto;
+      }
+      .longitudinal-table th:first-child,
+      .longitudinal-table td:first-child {
+        position: static !important;
+        box-shadow: none !important;
+      }
+      .longitudinal-table th,
+      .longitudinal-table td {
+        padding: 6px 8px !important;
+        border-color: #cbd5e1 !important;
+        white-space: normal !important;
+      }
+    }
   </style>
 </head>
 <body>
@@ -262,6 +402,122 @@
           </span>
         </div>
       </div>
+    </div>
+
+    <!-- REPORT HISTORY & LONGITUDINAL TRENDS SECTION -->
+    <div class="profile-card" style="margin-bottom: 24px;">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px;">
+        <div>
+          <h2 style="font-size: 18px; font-weight: 800; color: var(--dark); margin: 0; display: flex; align-items: center; gap: 8px;">
+            <i data-lucide="trending-up" style="color: var(--primary);"></i>
+            <span>Report History &amp; Longitudinal Biomarker Trends</span>
+          </h2>
+          <span style="font-size: 12px; color: var(--text-muted); font-weight: 600;">
+            Multi-Visit Decoppering &amp; Clinical Progress Across {{ longitudinal_assessments.total_visits }} Clinical Visits
+          </span>
+        </div>
+        {% if longitudinal_assessments.has_multiple_visits %}
+        <span class="{{ longitudinal_assessments.overall_badge }}">
+          {{ longitudinal_assessments.overall_trend }}
+        </span>
+        {% endif %}
+      </div>
+
+      {% if longitudinal_assessments and longitudinal_assessments.visits %}
+        <!-- CHRONOLOGICAL TIMELINE OF ALL VISITS -->
+        <div style="margin-bottom: 16px;">
+          <div style="font-size: 12px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px; display: flex; align-items: center; gap: 6px;">
+            <i data-lucide="calendar" style="width: 14px; height: 14px;"></i> Longitudinal Timeline (Day 1 to Latest Visit)
+          </div>
+          <div class="timeline-pills-bar">
+            {% for v in longitudinal_assessments.visits %}
+            <a href="{{ url_for('historical_assessment_report', assessment_id=v.record_id) }}" 
+               class="timeline-pill"
+               title="View Report for {{ v.header_title }}">
+              <i data-lucide="file-text" style="width: 12px; height: 12px;"></i>
+              <span><strong>{{ v.visit_day_label or v.day_label }}</strong> &bull; {{ v.date }}</span>
+            </a>
+            {% endfor %}
+          </div>
+        </div>
+
+        {% if longitudinal_assessments.has_multiple_visits %}
+        <!-- TRAJECTORY SYNTHESIS BANNER -->
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: var(--radius-sm); padding: 14px 18px; margin-bottom: 18px;">
+          <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 6px;">
+            <strong style="color: #0f172a; font-size: 13.5px; display: flex; align-items: center; gap: 6px;">
+              <i data-lucide="stethoscope" style="color: var(--primary); width: 15px; height: 15px;"></i>
+              Therapeutic Response Trajectory
+            </strong>
+            <div style="font-size: 12px; color: #64748b;">
+              Improving Biomarkers: <strong style="color: #15803d;">{{ longitudinal_assessments.improved_count }}</strong> &bull;
+              Elevated: <strong style="color: #b91c1c;">{{ longitudinal_assessments.worsened_count }}</strong>
+            </div>
+          </div>
+          <p style="font-size: 13px; color: #334155; margin: 0; line-height: 1.5;">
+            {{ longitudinal_assessments.clinical_synthesis }}
+          </p>
+        </div>
+
+        <!-- MULTI-VISIT COMPARISON TABLE -->
+        <div class="longitudinal-table-wrapper">
+          <table class="longitudinal-table">
+            <thead>
+              <tr>
+                <th style="min-width: 170px;">Test Parameter</th>
+                <th style="min-width: 110px;">Reference Range</th>
+                {% for v in longitudinal_assessments.visits %}
+                <th style="min-width: 110px;">
+                  {{ v.visit_day_label or v.day_label }}<br>
+                  <span style="font-size: 10px; font-weight: 600; opacity: 0.8;">{{ v.date }}</span>
+                </th>
+                {% endfor %}
+                <th style="min-width: 140px; text-align: right;">Variation / Trend</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for param in longitudinal_assessments.parameters %}
+              <tr>
+                <td>
+                  <strong style="color: #0f172a;">{{ param.label }}</strong>
+                  <span style="display: block; font-size: 11px; color: #64748b;">{{ param.unit }}</span>
+                </td>
+                <td style="font-size: 12px; color: #64748b;">
+                  {{ param.reference_range }}
+                </td>
+                {% for val in param.visit_values %}
+                <td style="font-family: monospace; font-size: 13px; font-weight: 700;">
+                  {% if val is not none %}{{ val }}{% else %}<span style="color: #94a3b8; font-weight: 400;">—</span>{% endif %}
+                </td>
+                {% endfor %}
+                <td style="text-align: right;">
+                  <span class="{{ param.trend_badge }}" style="font-size: 11px;">
+                    {{ param.trend_text }}
+                  </span>
+                </td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% else %}
+        <!-- SINGLE VISIT (BASELINE) NOTICE -->
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: var(--radius-sm); padding: 18px; text-align: center;">
+          <div style="color: var(--primary); margin-bottom: 6px;"><i data-lucide="calendar-check" style="width: 28px; height: 28px;"></i></div>
+          <strong style="color: #0f172a; font-size: 14px; display: block; margin-bottom: 4px;">Baseline Test (Day 1) Recorded</strong>
+          <p style="font-size: 13px; color: #64748b; margin: 0 auto; max-width: 540px; line-height: 1.5;">
+            Only one clinical assessment has been conducted for <strong>{{ patient.patient_name }} ({{ patient.patient_id }})</strong>.
+            When a follow-up assessment is recorded, this longitudinal table will automatically compute variations, percentage deltas, and therapeutic trends.
+          </p>
+        </div>
+        {% endif %}
+      {% else %}
+        <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: var(--radius-sm); padding: 18px; text-align: center;">
+          <p style="font-size: 13px; color: #64748b; margin: 0;">
+            No historical clinical reports found for this patient.
+          </p>
+        </div>
+      {% endif %}
     </div>
 
     <!-- ASSESSMENT TIMELINE -->

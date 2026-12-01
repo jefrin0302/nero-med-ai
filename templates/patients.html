@@ -361,11 +361,9 @@
             <td>
               {% if p.latest_prediction_text %}
               {% if 'High' in p.latest_prediction_text %}
-              <span class="badge-high-risk"><i data-lucide="alert-triangle" style="width: 12px; height: 12px;"></i> High
-                Risk</span>
+              <span class="badge-high-risk"><i data-lucide="alert-triangle" style="width: 12px; height: 12px;"></i> High Risk</span>
               {% else %}
-              <span class="badge-low-risk"><i data-lucide="check" style="width: 12px; height: 12px;"></i> Low
-                Risk</span>
+              <span class="badge-low-risk"><i data-lucide="check" style="width: 12px; height: 12px;"></i> Low Risk</span>
               {% endif %}
               {% else %}
               <span class="badge-pending">Unassessed</span>

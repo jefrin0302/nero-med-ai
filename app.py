@@ -122,6 +122,7 @@ from database import (
     get_lab_report_by_id,
     get_latest_lab_report_for_patient,
     get_patient_comparison_data,
+    get_patient_longitudinal_series,
     DEFAULT_DB_PATH
 )
 from lab_import import (
@@ -1629,6 +1630,12 @@ def patient_compare_view(patient_id):
             db_path=db_path
         )
 
+        longitudinal_series = get_patient_longitudinal_series(
+            patient_id=patient_id,
+            comparison_type=comp_type,
+            db_path=db_path
+        )
+
         all_assessments = get_patient_history(patient_id, db_path=db_path)
         all_lab_reports = get_lab_reports(patient_id=patient_id, db_path=db_path)
 
@@ -1636,6 +1643,7 @@ def patient_compare_view(patient_id):
             "patient_compare.html",
             patient=patient,
             comparison=comparison,
+            longitudinal_series=longitudinal_series,
             comp_type=comp_type,
             id1=id1,
             id2=id2,
@@ -1667,6 +1675,24 @@ def api_patient_compare(patient_id):
         return jsonify({"success": True, "comparison": data})
     except Exception as e:
         logger.exception("API compare error for %s: %s", patient_id, e)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/patient/<patient_id>/longitudinal", methods=["GET"])
+@roles_required("admin", "clinician", "lab_staff")
+def api_patient_longitudinal(patient_id):
+    """API endpoint returning multi-visit longitudinal comparison series and trend statistics."""
+    try:
+        db_path = get_active_db_path()
+        comp_type = request.args.get("type", "assessment")
+        data = get_patient_longitudinal_series(
+            patient_id=patient_id,
+            comparison_type=comp_type,
+            db_path=db_path
+        )
+        return jsonify({"success": True, "longitudinal": data}), 200
+    except Exception as e:
+        logger.exception("API longitudinal error for %s: %s", patient_id, e)
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -1750,11 +1776,15 @@ def patient_history_view(patient_id):
         
         history = get_patient_history(patient_id, db_path)
         lab_reports = get_lab_reports(patient_id=patient_id, db_path=db_path)
+        longitudinal_assessments = get_patient_longitudinal_series(patient_id, comparison_type="assessment", db_path=db_path)
+        longitudinal_lab = get_patient_longitudinal_series(patient_id, comparison_type="lab", db_path=db_path)
         return render_template(
             "patient_history.html",
             patient=patient,
             history=history,
-            lab_reports=lab_reports
+            lab_reports=lab_reports,
+            longitudinal_assessments=longitudinal_assessments,
+            longitudinal_lab=longitudinal_lab
         )
     except Exception as e:
         logger.exception("Error retrieving patient history for %s: %s", patient_id, e)
@@ -1911,6 +1941,8 @@ def historical_assessment_report(assessment_id):
         except Exception:
             pass
 
+        longitudinal_data = get_patient_longitudinal_series(assessment["patient_id"], db_path=db_path)
+
         return render_template(
             "result.html",
             prediction_text=pred_text,
@@ -1929,7 +1961,8 @@ def historical_assessment_report(assessment_id):
             assessment_date=formatted_date,
             is_historical=True,
             stored_leipzig_score=assessment.get("leipzig_score"),
-            model_version=assessment.get("model_version") or "v1.0.0"
+            model_version=assessment.get("model_version") or "v1.0.0",
+            longitudinal_data=longitudinal_data
         )
     except Exception as e:
         logger.exception("Error rendering historical assessment report #%s: %s", assessment_id, e)
@@ -2122,6 +2155,8 @@ def submit():
             db_path=db_path
         )
 
+        longitudinal_data = get_patient_longitudinal_series(patient_record["patient_id"], db_path=db_path)
+
         return render_template(
             "result.html",
             prediction_text=txt,
@@ -2140,7 +2175,8 @@ def submit():
             assessment_date=datetime.now().strftime("%B %d, %Y — %H:%M"),
             is_historical=False,
             stored_leipzig_score=leipzig_breakdown.get("total_score", 0),
-            model_version=model_ver
+            model_version=model_ver,
+            longitudinal_data=longitudinal_data
         )
     except (ValueError, TypeError) as ve:
         logger.warning("Validation error in /submit: %s", ve)

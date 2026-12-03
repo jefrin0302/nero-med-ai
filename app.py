@@ -2808,14 +2808,27 @@ def api_chat():
             title = (user_msg[:40] + "...") if len(user_msg) > 40 else user_msg
             create_or_get_chat_session(session_id, user_id, username, title=title or "Clinical Consultation", db_path=db_path)
         else:
+            existing_sess = get_chat_session_by_id(session_id, db_path=db_path)
+            if existing_sess and existing_sess.get("user_id") != user_id and session.get("role") != "admin":
+                return jsonify({"response": "Unauthorized session access."}), 403
             create_or_get_chat_session(session_id, user_id, username, title="Clinical Consultation", db_path=db_path)
 
-        # Build turn context from DB if not provided by client
-        if client_history is not None:
-            chat_history = client_history
-        else:
-            db_msgs = get_chat_session_messages(session_id, db_path=db_path)
+        # Always prefer authoritative server-side SQLite session history.
+        db_msgs = get_chat_session_messages(session_id, db_path=db_path)
+        if db_msgs:
             chat_history = [{"role": m["role"], "content": m["content"]} for m in db_msgs[-6:]]
+        elif isinstance(client_history, list):
+            # Stateless fallback (new session with no DB turns yet): strip any
+            # client-forged assistant/system turns and cap/sanitize user-only turns.
+            chat_history = []
+            for item in client_history[-6:]:
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = str(item.get("content") or "").replace("\n", " ").strip()[:500]
+                    if content:
+                        chat_history.append({"role": "user", "content": content})
+            chat_history = chat_history[-4:]
+        else:
+            chat_history = []
 
         # Record user message turn
         add_chat_message(session_id, "user", user_msg, db_path=db_path)

@@ -2139,10 +2139,25 @@ class MedicalRAGSystem:
             "nutritional", "nutrient", "nutrients", "meal", "meals", "shellfish",
             "chocolate", "nuts", "mushroom", "mushrooms", "copper intake",
             "copper content", "indian food", "fruit", "fruits", "vegetable",
-            "vegetables", "coffee", "tea", "caffeine"
+            "vegetables", "coffee", "tea", "caffeine", "dal", "roti", "chapati",
+            "rice", "lentil", "lentils", "pulse", "pulses", "legume", "legumes",
+            "cereal", "cereals", "millet", "millets", "nutricereals", "spice",
+            "spices", "milk", "curd", "paneer", "fish", "meat", "poultry", "egg",
+            "eggs", "meal plan", "icmr", "nin", "ifct", "rda", "balanced"
         }
         tokens = set(re.findall(r'\b\w+\b', q_low))
         return any(kw in tokens or (" " in kw and kw in q_low) for kw in diet_kws)
+
+    @staticmethod
+    def _is_indian_dietary_query(query: str) -> bool:
+        q_low = (query or "").lower()
+        indian_kws = {
+            "indian", "indians", "icmr", "nin", "ifct", "dal", "roti", "chapati",
+            "rice", "pulses", "legumes", "nutricereals", "millets", "curd", "paneer",
+            "food groups", "balanced nutrition", "balanced diet", "daily nutrient"
+        }
+        tokens = set(re.findall(r'\b\w+\b', q_low))
+        return any(kw in tokens or (" " in kw and kw in q_low) for kw in indian_kws)
 
     def _get_embedding_model(self):
         """Lazy loads SentenceTransformer embedding model with offline local-cache fallback."""
@@ -2618,6 +2633,10 @@ class MedicalRAGSystem:
         sem_scores = getattr(self, "_candidate_semantic_scores", {})
 
         allow_general_diet = self._is_dietary_query(query)
+        is_indian_diet = self._is_indian_dietary_query(query)
+        is_wilson_diet = allow_general_diet and any(
+            w in query_clean for w in ["wilson", "copper", "chelating", "chelation", "penicillamine", "trientine", "zinc"]
+        )
         scored_candidates = []
         for doc_idx in candidate_indices:
             if doc_idx >= len(self._parsed_passages):
@@ -2631,15 +2650,20 @@ class MedicalRAGSystem:
                 "co-first authors", "guidance documents, developed by a panel of experts",
                 "practice guidelines committee", "all rights reserved", "all rights are reserved",
                 "published by elsevier", "reprint requests", "table of contents", "conflict of interest",
-                "terms and conditions", "copyright notice", "data mining, ai training"
+                "terms and conditions", "copyright notice", "data mining, ai training",
+                "hyderabad-500 007", "tarnaka, hyderabad", "revised edition 2024",
+                "first published 1998", "department of health research",
+                "ministry of health and family welfare, government of india",
+                "it is my pleasure to write a message for the latest edition"
             ])
+            is_cover_only = self._is_general_dietary_passage(header) and len(body.strip()) < 180 and "dietary guidelines for indians" in body_lower
             is_bibliography = (
                 body.count(" et al.") >= 2 or
                 bool(re.search(r'\[\d+\]\s+[A-Z][a-z]+ [A-Z]{1,2},', body)) or
                 bool(re.search(r'\b\d{2,4}\.\s+[A-Z][a-z]+', body)) or
                 bool(re.search(r'\b(?:J Pediatr|Hepatology|Lancet|Gastroenterology|Eur J Clin Nutr|Am J Clin Nutr|Clin Gastroenterol Hepatol)\b', body))
             )
-            if is_front_matter or is_bibliography:
+            if is_front_matter or is_cover_only or is_bibliography:
                 continue
 
             # 1. Lexical BM25 score on original query
@@ -2666,13 +2690,28 @@ class MedicalRAGSystem:
             density_scores = compute_diagnostic_density_score(body, body_lower)
             density_bonus = density_scores["total_density"]
 
+            # 6. Dietary intent & Wilson copper-restriction alignment boost
+            diet_boost = 0.0
+            if allow_general_diet:
+                hdr_low = header.lower()
+                if is_indian_diet and self._is_general_dietary_passage(header):
+                    diet_boost += 3.0
+                    if any(gk in body_lower for gk in ["guideline 1", "guideline 2", "food groups", "balanced diet", "cereals & nutricereals", "pulses & legumes", "eat plenty of vegetables"]):
+                        diet_boost += 2.5
+                if is_wilson_diet and not self._is_general_dietary_passage(header):
+                    if "low_copper_diet_wd.pdf" in hdr_low or any(
+                        dk in body_lower for dk in ["table 8", "0.9 mg", "mg/100 g", "shellfish", "chocolate", "organ meat", "copper intake", "dietary copper"]
+                    ):
+                        diet_boost += 3.0
+
             # Composite weighted relevance score
             final_score = (
                 (bm25_s * RAG_WEIGHT_BM25) +
                 (sem_s * RAG_WEIGHT_SEMANTIC) +
                 (sub_score * RAG_WEIGHT_SUBQUERY) +
                 prox_bonus +
-                density_bonus
+                density_bonus +
+                diet_boost
             )
 
             scored_candidates.append((final_score, doc_idx, p, body, body_lower, header, density_scores))
@@ -2756,6 +2795,34 @@ class MedicalRAGSystem:
                         selected_bodies.append(b)
                         seen_pages.add(hdr)
                         break
+
+        elif allow_general_diet and (is_indian_diet or is_wilson_diet):
+            if is_indian_diet:
+                indian_slots = 0
+                for s, idx, p, b, b_low, hdr, d_s in scored_candidates:
+                    if indian_slots >= 2:
+                        break
+                    if idx not in selected_indices and hdr not in seen_pages and self._is_general_dietary_passage(hdr):
+                        selected_indices.add(idx)
+                        selected_passages.append(p)
+                        selected_bodies.append(b)
+                        seen_pages.add(hdr)
+                        indian_slots += 1
+            if is_wilson_diet:
+                wilson_slots = 0
+                for s, idx, p, b, b_low, hdr, d_s in scored_candidates:
+                    if wilson_slots >= 2:
+                        break
+                    hdr_low = hdr.lower()
+                    if idx not in selected_indices and hdr not in seen_pages and not self._is_general_dietary_passage(hdr):
+                        if "low_copper_diet_wd.pdf" in hdr_low or any(
+                            dk in b_low for dk in ["table 8", "0.9 mg", "mg/100 g", "shellfish", "chocolate", "organ meat", "copper intake", "dietary copper"]
+                        ):
+                            selected_indices.add(idx)
+                            selected_passages.append(p)
+                            selected_bodies.append(b)
+                            seen_pages.add(hdr)
+                            wilson_slots += 1
 
         # Step B: Fill remaining slots with diversity and near-duplicate suppression
         for s, idx, p, b, b_low, hdr, d_s in scored_candidates:
@@ -3004,7 +3071,7 @@ class MedicalRAGSystem:
                     continue
 
                 s_lower = s_clean.lower()
-                if any(s_lower.startswith(lead) for lead in ['guidance statement', 'guidance statements', 'practice guidance', 'table ', 'recommendation ', 'recommendations ']):
+                if any(s_lower.startswith(lead) for lead in ['guidance statement', 'guidance statements', 'practice guidance', 'table ', 'figure ', 'recommendation ', 'recommendations ']):
                     continue
                 if any(b in s_lower for b in ["all rights reserved", "elsevier b.v", "co-first authors", "reprint requests", "fda, food"]):
                     continue
@@ -3023,9 +3090,13 @@ class MedicalRAGSystem:
                 coverage = (overlap / len(q_words)) if q_words else 0
                 s_score = overlap * 2.0 + coverage * 4.0
 
-                # Quantitative diagnostic thresholds and units bonus
-                if any(k in s_lower for k in ["mg/dl", "mg/d", "g/l", "µg/24", "ug/24", "µmol", "umol", "<10", "< 10", "<20", "< 20", ">100", "> 100", ">40", "> 40", "10-20", "20-40", "14 mg", "10 mg", "20 mg"]):
-                    s_score += 8.0
+                # Quantitative diagnostic thresholds vs. dietary/food copper units bonus
+                if self._is_dietary_query(user_question):
+                    if any(k in s_lower for k in ["mg/100", "mg/day", "mg/d", "0.9 mg", "g/day", "kcal", "ug/100", "µg/100"]):
+                        s_score += 8.0
+                else:
+                    if any(k in s_lower for k in ["mg/dl", "mg/d", "g/l", "µg/24", "ug/24", "µmol", "umol", "<10", "< 10", "<20", "< 20", ">100", "> 100", ">40", "> 40", "10-20", "20-40", "14 mg", "10 mg", "20 mg"]):
+                        s_score += 8.0
 
                 # High value clinical entities
                 if any(cop in s_lower for cop in [
@@ -3585,9 +3656,20 @@ Provide clear headings for:
                 if h_lines:
                     history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
 
+            diet_prompt_note = ""
+            if self._is_dietary_query(user_question):
+                diet_prompt_note = (
+                    "\nDIETARY QUERY RULE: The user is asking a nutrition or dietary question. "
+                    "If the retrieved CONTEXT PASSAGES contain relevant dietary guidelines, food groups, "
+                    "daily quantities, or food copper values (e.g., from DIETARY_GUIDELINES_for_Indians.pdf, "
+                    "Indian_Food_Tables.pdf, or Low_Copper_diet_WD.pdf), summarize them directly and clearly. "
+                    "Do NOT refuse merely because a general Indian nutrition passage does not mention Wilson's Disease "
+                    "diagnostic thresholds; include any Wilson copper-restriction caveats present in the context.\n"
+                )
+
             prompt = f"""You are a clinical decision-support AI assistant specialized in Wilson's Disease.
 {history_str}Answer the user's clinical question strictly using only the retrieved medical guideline context below.
-
+{diet_prompt_note}
 STRUCTURE YOUR CLINICAL ANSWER CLEARLY WITH THE FOLLOWING SECTIONS (omit sections that do not apply to the question):
 • DIRECT ANSWER: Concise summary answering the core question.
 • PROCEDURE / MEASUREMENT: Exact specimen collection protocol, handling, and measurement methods (if applicable).

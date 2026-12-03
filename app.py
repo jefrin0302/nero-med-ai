@@ -2885,6 +2885,69 @@ def api_chat():
         return jsonify({"response": "An error occurred while processing your clinical query. Please try again or consult server logs."}), 500
 
 
+@app.route("/api/transcribe", methods=["POST"])
+@roles_required("admin", "clinician")
+def api_transcribe():
+    """
+    Server-side audio transcription fallback for browsers where Web Speech API
+    (webkitSpeechRecognition) fails with 'network' or is unsupported.
+    """
+    try:
+        audio_file = request.files.get("audio")
+        if not audio_file:
+            return jsonify({"success": False, "error": "No audio file provided."}), 400
+
+        audio_bytes = audio_file.read()
+        if not audio_bytes:
+            return jsonify({"success": False, "error": "Recorded audio is empty."}), 400
+        if len(audio_bytes) > 10 * 1024 * 1024:
+            return jsonify({"success": False, "error": "Audio recording exceeds 10 MB limit."}), 413
+
+        mime_type = (audio_file.mimetype or "audio/webm").split(";")[0].strip()
+        if not mime_type.startswith("audio/"):
+            mime_type = "audio/webm"
+
+        gemini_client = getattr(rag_assistant, "gemini_client", None)
+        if gemini_client:
+            try:
+                from google.genai import types
+                model_to_use = getattr(rag_assistant, "gemini_model", "gemini-flash-lite-latest")
+                response = gemini_client.models.generate_content(
+                    model=model_to_use,
+                    contents=[
+                        types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                        "Transcribe the spoken audio verbatim into plain text. Return ONLY the transcribed words with no commentary, quotes, or formatting. If the audio is silent or unintelligible, return an empty string.",
+                    ],
+                )
+                transcript = (response.text or "").strip() if response else ""
+                return jsonify({"success": True, "transcript": transcript, "engine": "gemini"})
+            except Exception as e:
+                logger.warning("Gemini audio transcription failed: %s", e)
+
+        openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        if openai_key:
+            try:
+                import io
+                from openai import OpenAI
+                client = OpenAI(api_key=openai_key)
+                ext = mime_type.split("/")[-1] if "/" in mime_type else "webm"
+                bio = io.BytesIO(audio_bytes)
+                bio.name = f"voice.{ext}"
+                result = client.audio.transcriptions.create(model="whisper-1", file=bio)
+                transcript = (getattr(result, "text", None) or "").strip()
+                return jsonify({"success": True, "transcript": transcript, "engine": "openai_whisper"})
+            except Exception as e:
+                logger.warning("OpenAI audio transcription failed: %s", e)
+
+        return jsonify({
+            "success": False,
+            "error": "Voice transcription requires an active internet connection for Gemini/OpenAI speech services. Please type your query."
+        }), 503
+    except Exception as e:
+        logger.exception("Audio transcribe API error: %s", e)
+        return jsonify({"success": False, "error": "Failed to process audio recording."}), 500
+
+
 @app.route("/uploads/<path:filename>")
 @roles_required("admin", "clinician")
 def uploaded_file(filename):

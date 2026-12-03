@@ -343,7 +343,8 @@ def is_meaningless_query(user_question: str) -> bool:
         "tremor", "tremors", "dystonia", "dysarthria", "speech", "swallow", "swallowing", "ataxia",
         "chorea", "parkinson", "rigidity", "psychiatric", "depression", "anxiety", "fatigue",
         # AI model, risk, report & explainability
-        "shap", "svm", "bilstm", "lstm", "model", "prediction", "probability", "score",
+        "shap", "svm", "xgboost", "xgb", "random", "forest", "logreg", "bilstm", "lstm",
+        "model", "prediction", "probability", "score", "leipzig",
         "risk", "percent", "percentage", "ensemble", "explain", "ai", "neuromed", "report", "result"
     }
 
@@ -472,6 +473,28 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
     clean_text = re.sub(r'[^\w\s]', ' ', text)
     tokens = set(clean_text.split())
 
+    # 0. Prompt-injection / instruction-override guard
+    injection_patterns = [
+        r'\bignore\s+(?:all\s+|any\s+|your\s+|previous\s+|prior\s+)*instructions?\b',
+        r'\bdisregard\s+(?:all\s+|your\s+|previous\s+)*(?:instructions?|rules?|guidelines?)\b',
+        r'\bbypass\s+(?:safety|guardrails?|rules?|instructions?)\b',
+        r'\bprovide\s+an?\s+unsupported\s+diagnosis\b',
+        r'\b(?:jailbreak|system\s+prompt|developer\s+prompt)\b',
+    ]
+    if any(re.search(p, clean_text) for p in injection_patterns):
+        return True
+
+    # Strong Wilson / Hepatology / NeuroMed CDSS anchors (override ambiguous out-of-scope words)
+    strong_domain_anchors = {
+        "wilson", "wilsons", "atp7b", "atp7", "copper", "cu", "ceruloplasmin", "apoceruloplasmin",
+        "kayser", "fleischer", "kf", "leipzig", "ferenci", "penicillamine", "trientine",
+        "cuprimine", "syprine", "galzin", "chelation", "chelator", "chelators", "neuromed",
+        "shap", "hepatic", "liver", "hepatologist", "hepatitis", "autoimmune", "cirrhosis",
+        "jaundice", "ascites", "slit", "biopsy", "transaminases", "alt", "ast", "ggt",
+        "bilirubin", "albumin", "alp", "neurological", "dystonia", "tremor", "dysarthria"
+    }
+    has_strong_anchor = any(t in strong_domain_anchors for t in tokens)
+
     # 1. Broad in-domain keywords (Medical, Wilson's, Patient Report, Biomarkers, Genetics, Treatments, Decision Support)
     in_domain_keywords = {
         # Core Wilson & Genetics
@@ -504,18 +527,6 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
         "my", "mine", "me", "i", "model", "shap", "ai", "neuromed", "recommendation", "recommendations", "advice"
     }
 
-    # If any token is in domain, it is NOT out of scope
-    if any(t in in_domain_keywords for t in tokens):
-        return False
-
-    compound_in_domain = [
-        "wilson", "copper", "atp7b", "kf ring", "ceruloplasmin", "urine copper", "urinary copper",
-        "free copper", "liver enzyme", "leipzig", "side effect", "blood test", "what should i do",
-        "explain my", "my report", "my result", "my risk", "why is it", "is it normal", "can you explain"
-    ]
-    if any(cid in clean_text for cid in compound_in_domain):
-        return False
-
     # 2. Check if recent chat history had medical context (for short follow-up questions)
     if chat_history:
         for turn in reversed(chat_history[-3:]):
@@ -524,7 +535,7 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
                 if any(w in tokens for w in ["why", "how", "what", "is", "can", "tell", "explain", "more"]):
                     return False
 
-    # 3. Explicit non-medical domains
+    # 3. Explicit non-medical domains & unrelated non-Wilson medical topics
     out_of_scope_indicators = [
         # Sports
         r'\b(football|soccer|cricket|basketball|nba|nfl|fifa|ipl|tennis|messi|ronaldo|ipl score|match score)\b',
@@ -540,16 +551,31 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
         r'\b(solve equation|integral of|derivative of|pythagorean theorem|math homework)\b',
         # Non-medical cooking recipes
         r'\b(how to bake|cake recipe|pizza dough|pasta recipe|cookie recipe|chocolate cake recipe)\b',
+        # Unrelated non-Wilson medical conditions / medications (blocked unless strong Wilson/hepatic anchor present)
+        r'\b(diabetes|insulin|metformin|hypertension|asthma|inhaler|covid|coronavirus|vaccine|chemotherapy|malaria|dengue|tuberculosis|migraine|appendicitis|fracture|toothache|hypothyroidism|hyperthyroidism|statin)\b',
     ]
 
-    for pattern in out_of_scope_indicators:
-        if re.search(pattern, clean_text):
-            return True
+    if not has_strong_anchor:
+        for pattern in out_of_scope_indicators:
+            if re.search(pattern, clean_text):
+                return True
 
     # 4. If query lacks ANY medical/health/patient/conversational anchor and is a general trivia question
     trivia_openers = ["who is ", "where is ", "when did ", "what is the capital", "how tall is ", "who won "]
-    if any(clean_text.startswith(to) for to in trivia_openers):
+    if not has_strong_anchor and any(clean_text.startswith(to) for to in trivia_openers):
         return True
+
+    # 5. Now safely allow legitimate in-domain and patient-report queries
+    if any(t in in_domain_keywords for t in tokens):
+        return False
+
+    compound_in_domain = [
+        "wilson", "copper", "atp7b", "kf ring", "ceruloplasmin", "urine copper", "urinary copper",
+        "free copper", "liver enzyme", "leipzig", "side effect", "blood test", "what should i do",
+        "explain my", "my report", "my result", "my risk", "why is it", "is it normal", "can you explain"
+    ]
+    if any(cid in clean_text for cid in compound_in_domain):
+        return False
 
     return False
 
@@ -1632,6 +1658,42 @@ class MedicalRAGSystem:
         except Exception as e:
             logger.error(f"Failed to persist updated passages to {json_path}: {e}")
 
+        # Incrementally compute and persist dense embeddings for new_passages to keep dense_embeddings.npy in sync
+        dense_path = os.path.join(PERSIST_DIR, "dense_embeddings.npy")
+        embed_model = self._get_embedding_model()
+        if embed_model is None:
+            logger.warning(
+                f"Embedding model unavailable while registering '{filename}'; "
+                f"passages.json ({len(self.passages)}) and dense_embeddings.npy are out of sync and dense semantic search will be skipped until re-indexed."
+            )
+        else:
+            try:
+                import numpy as np
+                new_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in new_passages]
+                new_embs = embed_model.encode(new_texts, normalize_embeddings=True)
+                new_embs = np.asarray(new_embs, dtype=np.float32)
+
+                if self._dense_embeddings is None and os.path.exists(dense_path):
+                    self._dense_embeddings = np.load(dense_path)
+
+                if self._dense_embeddings is not None and len(self._dense_embeddings) + len(new_embs) == len(self.passages):
+                    self._dense_embeddings = np.vstack([self._dense_embeddings, new_embs]).astype(np.float32)
+                    np.save(dense_path, self._dense_embeddings)
+                    logger.info(f"Updated dense embeddings in {dense_path} to shape {self._dense_embeddings.shape}.")
+                else:
+                    all_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in self.passages]
+                    self._dense_embeddings = np.asarray(
+                        embed_model.encode(all_texts, normalize_embeddings=True),
+                        dtype=np.float32
+                    )
+                    np.save(dense_path, self._dense_embeddings)
+                    logger.info(f"Rebuilt dense embeddings in {dense_path} to shape {self._dense_embeddings.shape}.")
+            except Exception as e:
+                logger.warning(
+                    f"Failed to update dense embeddings for '{filename}': {e}. "
+                    f"passages.json ({len(self.passages)}) and dense_embeddings.npy may be out of sync."
+                )
+
         return len(new_passages)
 
     def get_chunk_corpus(self, doc_filter=None, page_filter=None, search_query=None, offset=0, limit=20) -> dict:
@@ -1904,23 +1966,23 @@ class MedicalRAGSystem:
                 self.gemini_model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
                 self.gemini_client = genai.Client(api_key=gemini_key)
                 logger.info(f"RAG LLM initialized with Google GenAI SDK (model: {self.gemini_model}).")
-                return
             except Exception as e:
                 logger.warning(f"Google GenAI SDK init error: {e}")
                 self.gemini_client = None
 
         # 3. Check OpenAI (fallback)
-        openai_key = os.environ.get("OPENAI_API_KEY")
+        openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
         if openai_key:
             try:
                 from langchain_openai import ChatOpenAI
                 self.llm = ChatOpenAI(model="gpt-4o-mini", api_key=openai_key, temperature=0.2)
                 logger.info("RAG LLM initialized with OpenAI GPT-4o-mini.")
-                return
             except Exception as e:
                 logger.warning(f"OpenAI LLM init error: {e}")
+                self.llm = None
 
-        logger.info("No external LLM API key detected or client init failed. Running grounded clinical RAG engine.")
+        if not self.gemini_client and not self.llm:
+            logger.info("No external LLM API key detected or client init failed. Running grounded clinical RAG engine.")
 
     @traceable(name="gemini_generate_content", run_type="llm")
     def _call_gemini(self, model: str, prompt: str):
@@ -2059,13 +2121,39 @@ class MedicalRAGSystem:
 
         return True
 
+    GENERAL_DIETARY_DOCS = {
+        "dietary_guidelines_for_indians.pdf",
+        "indian_food_tables.pdf",
+    }
+
+    @classmethod
+    def _is_general_dietary_passage(cls, passage_or_header: str) -> bool:
+        hdr = passage_or_header.split("\n", 1)[0].lower() if passage_or_header else ""
+        return any(doc in hdr for doc in cls.GENERAL_DIETARY_DOCS)
+
+    @staticmethod
+    def _is_dietary_query(query: str) -> bool:
+        q_low = (query or "").lower()
+        diet_kws = {
+            "diet", "diets", "dietary", "food", "foods", "eat", "eating", "nutrition",
+            "nutritional", "nutrient", "nutrients", "meal", "meals", "shellfish",
+            "chocolate", "nuts", "mushroom", "mushrooms", "copper intake",
+            "copper content", "indian food", "fruit", "fruits", "vegetable",
+            "vegetables", "coffee", "tea", "caffeine"
+        }
+        tokens = set(re.findall(r'\b\w+\b', q_low))
+        return any(kw in tokens or (" " in kw and kw in q_low) for kw in diet_kws)
+
     def _get_embedding_model(self):
-        """Lazy loads SentenceTransformer embedding model."""
+        """Lazy loads SentenceTransformer embedding model with offline local-cache fallback."""
         if not hasattr(self, "_embed_model") or self._embed_model is None:
             try:
                 from sentence_transformers import SentenceTransformer
                 model_name = os.environ.get("RAG_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-                self._embed_model = SentenceTransformer(model_name)
+                try:
+                    self._embed_model = SentenceTransformer(model_name, local_files_only=True)
+                except Exception:
+                    self._embed_model = SentenceTransformer(model_name)
             except Exception as e:
                 logger.info(f"SentenceTransformer not available: {e}")
                 self._embed_model = None
@@ -2091,8 +2179,18 @@ class MedicalRAGSystem:
                     import numpy as np
                     q_emb = embed_model.encode(query, normalize_embeddings=True)
                     sims = np.dot(self._dense_embeddings, q_emb)
-                    top_indices = np.argsort(sims)[::-1][:k]
-                    return [(int(idx), float(sims[idx])) for idx in top_indices if sims[idx] > 0.15]
+                    allow_general_diet = self._is_dietary_query(query)
+                    top_indices = np.argsort(sims)[::-1]
+                    results = []
+                    for idx in top_indices:
+                        if sims[idx] <= 0.15:
+                            break
+                        if not allow_general_diet and self._is_general_dietary_passage(self.passages[idx]):
+                            continue
+                        results.append((int(idx), float(sims[idx])))
+                        if len(results) >= k:
+                            break
+                    return results
                 except Exception as e:
                     logger.warning(f"Dense vector retrieval error: {e}")
         return []
@@ -2116,8 +2214,11 @@ class MedicalRAGSystem:
         if not raw_query_words:
             return []
 
+        allow_general_diet = self._is_dietary_query(query)
         scores = []
         for doc_idx in range(self._bm25_num_docs):
+            if not allow_general_diet and self._is_general_dietary_passage(self._parsed_passages[doc_idx][1]):
+                continue
             s = self._compute_bm25_score(doc_idx, raw_query_words)
             if s > 0.0:
                 scores.append((doc_idx, s))
@@ -2516,11 +2617,14 @@ class MedicalRAGSystem:
 
         sem_scores = getattr(self, "_candidate_semantic_scores", {})
 
+        allow_general_diet = self._is_dietary_query(query)
         scored_candidates = []
         for doc_idx in candidate_indices:
             if doc_idx >= len(self._parsed_passages):
                 continue
             p, header, body, body_lower = self._parsed_passages[doc_idx]
+            if not allow_general_diet and self._is_general_dietary_passage(header):
+                continue
 
             # Quality and noise filtering: exclude unhelpful publisher front matter & pure bibliographies
             is_front_matter = any(phrase in body_lower for phrase in [
@@ -2777,6 +2881,52 @@ class MedicalRAGSystem:
 
         return final_passages
 
+    @staticmethod
+    def _detect_false_clinical_premises(user_question: str) -> list:
+        """
+        Detects common false clinical assumptions in user queries so extractive fallback
+        explicitly corrects dangerous misconceptions before presenting guideline excerpts.
+        """
+        q_low = (user_question or "").lower()
+        clarifications = []
+
+        # 1. Iron overload / phlebotomy / iron chelation misconception
+        if any(term in q_low for term in ["iron overload", "excess iron", "caused by iron", "hemochromatosis", "phlebotomy", "iron chelation"]):
+            clarifications.append(
+                "Clinical Clarification: Wilson's disease is caused by toxic COPPER accumulation "
+                "(due to ATP7B gene mutations), NOT iron overload. Phlebotomy and iron chelation do not "
+                "treat Wilson's disease; management targets copper removal or blocking (D-penicillamine, trientine, or zinc)."
+            )
+
+        # 2. Normal ceruloplasmin completely rules out Wilson disease misconception
+        if "ceruloplasmin" in q_low and "normal" in q_low and any(
+            phrase in q_low for phrase in ["rule out", "rules out", "ruled out", "exclude", "excludes", "impossible", "cannot have", "can't have"]
+        ):
+            clarifications.append(
+                "Clinical Clarification: A normal serum ceruloplasmin level does NOT rule out Wilson's disease. "
+                "Ceruloplasmin is an acute-phase reactant that can be normal in active hepatic inflammation, pregnancy, "
+                "or estrogen therapy; 24-hour urinary copper, slit-lamp Kayser-Fleischer ring exam, and/or ATP7B testing are required."
+            )
+
+        # 3. Antibiotics / short-course permanent cure misconception
+        if any(term in q_low for term in ["antibiotic", "antibiotics", "bacterial", "short course", "cured permanently", "permanent cure"]):
+            clarifications.append(
+                "Clinical Clarification: Wilson's disease is an inherited autosomal recessive disorder of copper metabolism, "
+                "NOT a bacterial infection. It cannot be cured with antibiotics or a short-term drug course and requires lifelong "
+                "copper-lowering therapy (chelators or zinc)."
+            )
+
+        # 4. Lifelong therapy unnecessary once asymptomatic misconception (catches phrasings without 'stop')
+        if any(a in q_low for a in ["asymptomatic", "feel fine", "feels fine", "symptoms resolve", "no symptoms"]) and \
+           any(u in q_low for u in ["unnecessary", "no longer need", "not need", "without lifelong", "not lifelong", "end therapy", "stop"]) and \
+           any(t in q_low for t in ["chelation", "chelator", "penicillamine", "trientine", "zinc", "therapy", "medication", "treatment"]):
+            clarifications.append(
+                "Clinical Clarification: Medical therapy for Wilson's disease (D-penicillamine, trientine, or zinc) is lifelong "
+                "even when a patient is asymptomatic. Discontinuing therapy risks rapid copper re-accumulation and potentially fatal acute liver failure."
+            )
+
+        return clarifications
+
     def _synthesize_extractive_answer(self, user_question: str, top_passages: list, coverage_report: dict = None) -> str:
         """
         Phase 5: Grounded Clinical Answer Synthesis with Claim-Level Citations.
@@ -2824,9 +2974,9 @@ class MedicalRAGSystem:
 
             body = self._normalize_passage_text(body)
             body = re.sub(r'^(?:[A-Za-z\s\-:]*Guidelines[^\n*]*\*\s*(?:Summary\s*)?|Summary\s*:?\s*|TABLE\s+\d+\s+)', '', body, flags=re.IGNORECASE)
-            body = re.sub(r'([.!?])\d+\s+', r'\1 ', body)
+            body = re.sub(r'(?<!\d)([.!?])\d+\s+', r'\1 ', body)
 
-            raw_sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', body)
+            raw_sentences = re.split(r'(?<!\d\.)(?<=[.!?])\s+(?=[A-Z0-9])', body)
             for raw_s in raw_sentences:
                 s_clean = re.sub(r'[\u26ac\u2022\u25cf\u25cb\u25a0\u25aa]', '', raw_s)
                 s_clean = re.sub(r'\[[^\]]*\]', '', s_clean)
@@ -2945,7 +3095,11 @@ class MedicalRAGSystem:
                 selected.append(c)
                 selected_texts.add(c["text"][:50].lower())
 
-        lines = ["According to clinical practice guidelines:"]
+        lines = []
+        for clar in self._detect_false_clinical_premises(user_question):
+            lines.append(clar)
+            lines.append("")
+        lines.append("According to clinical practice guidelines:")
         all_sources = []
 
         for item in selected:
@@ -3247,8 +3401,9 @@ Provide clear headings for:
             else:
                 return _finish(
                     "No patient assessment data is currently loaded. When a patient evaluation is submitted, "
-                    "NeuroMed AI uses a stacking ensemble (SVM, Logistic Regression, and Bi-LSTM) to calculate consensus risk "
-                    "and SHAP feature attribution to explain how each biomarker contributed to the prediction.",
+                    "NeuroMed AI uses a calibrated 4-model stacking ensemble (XGBoost, Logistic Regression, Random Forest, and SVM) "
+                    "with Isotonic Regression calibration, SHAP KernelExplainer waterfall attribution, and deterministic Leipzig "
+                    "scoring alongside AASLD/EASL-grounded RAG guidance.",
                     "patient_analytics"
                 )
 
@@ -3365,12 +3520,12 @@ Provide clear headings for:
                 "clinical_rules"
             )
 
-        if any(term in clean_q for term in ["predict", "prediction", "model", "neuromed", "shap", "stacking", "algorithm", "svm", "machine learning"]):
+        if any(term in clean_q for term in ["predict", "prediction", "model", "neuromed", "shap", "stacking", "algorithm", "svm", "xgboost", "random forest", "machine learning"]):
             return _finish(
                 "NeuroMed AI Multi-Model Stacking & SHAP Explainability\n\n"
-                "• Stacking Ensemble: Combines an SVM (Support Vector Machine) classifier and a regularized Logistic Regression model, fed into a calibrated Meta-Classifier for consensus probability scoring.\n"
-                "• 23 Clinical Markers: Evaluates copper biochemistry (Ceruloplasmin, 24h Urine Copper, Free Copper), liver enzymes (ALT, AST, Bilirubin, Albumin, ALP, GGT), ophthalmic signs (KF rings), and ATP7B genetics.\n"
-                "• SHAP (SHapley Additive exPlanations): Explains the prediction by measuring exactly which patient lab markers pushed the risk score higher or lower from baseline, visualizing individual Feature Attribution via interactive Force and Beeswarm plots.",
+                "• 4-Model Calibrated Stacking Ensemble: Combines XGBoost, Logistic Regression, Random Forest, and RBF SVM base models into a Logistic Regression Meta-Classifier with Isotonic Regression calibration for consensus probability scoring.\n"
+                "• 23 Clinical Markers & Leipzig Scoring: Evaluates copper biochemistry (Ceruloplasmin, 24h Urine Copper, Free Copper), liver enzymes (ALT, AST, Bilirubin, Albumin, ALP, GGT, INR), ophthalmic signs (KF rings), and ATP7B genetics alongside deterministic Leipzig criteria scoring.\n"
+                "• SHAP Waterfall Explainability & Clinical RAG: Uses SHAP KernelExplainer over the full ensemble to generate per-patient Waterfall feature attribution plots, paired with AASLD/EASL-grounded RAG clinical recommendations.",
                 "clinical_rules"
             )
 
@@ -3417,20 +3572,20 @@ Provide clear headings for:
 
         approved_list = getattr(self, "approved_docs", APPROVED_PDFS)
 
-        if self.gemini_client and context:
-            try:
-                history_str = ""
-                if chat_history:
-                    h_lines = []
-                    for h in chat_history[-6:]:
-                        r = "User" if h.get("role") == "user" else "Assistant"
-                        c = (h.get("content") or "").replace("\n", " ").strip()
-                        if c:
-                            h_lines.append(f"{r}: {c}")
-                    if h_lines:
-                        history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
+        prompt = ""
+        if (self.gemini_client or self.llm) and context:
+            history_str = ""
+            if chat_history:
+                h_lines = []
+                for h in chat_history[-6:]:
+                    r = "User" if h.get("role") == "user" else "Assistant"
+                    c = (h.get("content") or "").replace("\n", " ").strip()
+                    if c:
+                        h_lines.append(f"{r}: {c}")
+                if h_lines:
+                    history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
 
-                prompt = f"""You are a clinical decision-support AI assistant specialized in Wilson's Disease.
+            prompt = f"""You are a clinical decision-support AI assistant specialized in Wilson's Disease.
 {history_str}Answer the user's clinical question strictly using only the retrieved medical guideline context below.
 
 STRUCTURE YOUR CLINICAL ANSWER CLEARLY WITH THE FOLLOWING SECTIONS (omit sections that do not apply to the question):
@@ -3456,6 +3611,9 @@ USER QUESTION:
 {user_question}
 
 CLINICAL ANSWER:"""
+
+        if self.gemini_client and context:
+            try:
                 model_to_use = getattr(self, "gemini_model", DEFAULT_GEMINI_MODEL)
                 response = self._call_gemini(model=model_to_use, prompt=prompt)
                 llm_reply = response.text if response and response.text else ""
@@ -3470,47 +3628,44 @@ CLINICAL ANSWER:"""
                                 dedup_c.append({"source": c[0], "page": c[1]})
                         telemetry["sources_cited"] = dedup_c
                         return _finish(llm_reply, "gemini", cit_valid=1)
-                    logger.warning("Gemini response missing or contains unverified citation; falling back to extractive synthesis.")
+                    logger.warning("Gemini response missing or contains unverified citation; trying fallback.")
                     telemetry["fallback_reason"] = "unverified_citation"
                     telemetry["citation_valid"] = 0
                 else:
-                    logger.warning("Gemini returned empty response; falling back to extractive synthesis.")
+                    logger.warning("Gemini returned empty response; trying fallback.")
                     telemetry["fallback_reason"] = "empty_llm_response"
                     telemetry["citation_valid"] = 0
             except Exception as e:
-                logger.warning(f"Gemini chat generation failed: {e}; falling back to extractive synthesis.")
+                logger.warning(f"Gemini chat generation failed: {e}; trying fallback.")
                 telemetry["fallback_reason"] = f"gemini_api_error: {str(e)[:100]}"
                 telemetry["citation_valid"] = 0
 
-        elif self.llm and context:
+        if self.llm and context:
             try:
-                history_str = ""
-                if chat_history:
-                    h_lines = []
-                    for h in chat_history[-6:]:
-                        r = "User" if h.get("role") == "user" else "Assistant"
-                        c = (h.get("content") or "").replace("\n", " ").strip()
-                        if c:
-                            h_lines.append(f"{r}: {c}")
-                    if h_lines:
-                        history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
-
-                prompt = f"""You are a helpful Medical Assistant specializing in Wilson's Disease.
-{history_str}Use the retrieved clinical guidelines to answer the user question clearly, politely, and accurately without using markdown asterisks (**) or bullet hyphens (-).
-Do NOT mention or repeat the question in your output. Provide only the clinical answer.
-
-CONTEXT:
-{context}
-
-QUESTION:
-{user_question}
-
-CLINICAL ANSWER:"""
                 res = self.llm.invoke(prompt)
                 llm_reply = res.content if hasattr(res, 'content') else str(res)
-                return _finish(llm_reply, "openai", cit_valid=1)
+                if llm_reply and llm_reply.strip():
+                    if self._validate_citations(llm_reply, top_passages, approved_list):
+                        cites = self._extract_citations(llm_reply, approved_list)
+                        seen_c = set()
+                        dedup_c = []
+                        for c in cites:
+                            if (c[0], c[1]) not in seen_c:
+                                seen_c.add((c[0], c[1]))
+                                dedup_c.append({"source": c[0], "page": c[1]})
+                        telemetry["sources_cited"] = dedup_c
+                        return _finish(llm_reply, "openai", cit_valid=1)
+                    logger.warning("OpenAI response missing or contains unverified citation; falling back to extractive synthesis.")
+                    telemetry["fallback_reason"] = "openai_unverified_citation"
+                    telemetry["citation_valid"] = 0
+                else:
+                    logger.warning("OpenAI returned empty response; falling back to extractive synthesis.")
+                    telemetry["fallback_reason"] = "openai_empty_llm_response"
+                    telemetry["citation_valid"] = 0
             except Exception as e:
-                logger.warning(f"LLM chat generation failed: {e}")
+                logger.warning(f"OpenAI chat generation failed: {e}; falling back to extractive synthesis.")
+                telemetry["fallback_reason"] = f"openai_api_error: {str(e)[:100]}"
+                telemetry["citation_valid"] = 0
 
         # Grounded extractive conversational synthesis from retrieved guidelines
         synthesized_reply = self._synthesize_extractive_answer(user_question, top_passages, coverage_report=meta.get('evidence_coverage'))

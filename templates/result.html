@@ -1334,6 +1334,100 @@
     let recognition = null;
     let isListening = false;
     let chatHistory = [];
+    let ttsGenerationId = 0;
+    let activeUtterance = null;
+
+    function showAudioNotice(msg) {
+      const messagesContainer = document.getElementById('chat-messages');
+      if (!messagesContainer || !msg) return;
+      const noticeDiv = document.createElement('div');
+      noticeDiv.style.cssText = 'background: var(--warning-bg, #fffbeb); color: var(--warning-text, #92400e); border: 1px solid var(--warning, #f59e0b); padding: 8px 12px; border-radius: 10px; max-width: 88%; align-self: flex-start; font-size: 12px; line-height: 1.45;';
+      noticeDiv.innerText = msg;
+      messagesContainer.appendChild(noticeDiv);
+      messagesContainer.scrollTop = messagesContainer.scrollHeight;
+    }
+
+    function stopSpeechSynthesis() {
+      ttsGenerationId += 1;
+      activeUtterance = null;
+      if ('speechSynthesis' in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch (e) {
+          console.warn('speechSynthesis.cancel failed:', e);
+        }
+      }
+    }
+
+    function unlockSpeechSynthesis() {
+      if (!('speechSynthesis' in window)) return;
+      try {
+        if (window.speechSynthesis.paused) {
+          window.speechSynthesis.resume();
+        }
+        const unlockUtterance = new SpeechSynthesisUtterance('');
+        unlockUtterance.volume = 0;
+        window.speechSynthesis.speak(unlockUtterance);
+      } catch (e) {
+        console.warn('speechSynthesis unlock warning:', e);
+      }
+    }
+
+    function getPreferredLocalVoice() {
+      if (!('speechSynthesis' in window)) return null;
+      const voices = window.speechSynthesis.getVoices() || [];
+      if (!voices.length) return null;
+      return (
+        voices.find(v => v.localService === true && v.lang.startsWith('en') && (v.name.includes('Microsoft') || v.name.includes('Natural') || v.name.includes('Samantha'))) ||
+        voices.find(v => v.localService === true && v.lang.startsWith('en')) ||
+        voices.find(v => v.lang.startsWith('en')) ||
+        null
+      );
+    }
+
+    if ('speechSynthesis' in window && typeof window.speechSynthesis.onvoiceschanged !== 'undefined') {
+      window.speechSynthesis.onvoiceschanged = () => {
+        window.speechSynthesis.getVoices();
+      };
+    }
+
+    function chunkTextForSpeech(text, maxLen = 200) {
+      if (!text) return [];
+      // Split on newlines or sentence endings while never splitting decimals (e.g. 0.6 µmol/24 hours, 0.2 g/L)
+      const rawParts = text
+        .split(/\n+|(?<!\d)(?<=[.!?])\s+(?=[A-Z0-9•])/)
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      const chunks = [];
+      let current = '';
+      for (const part of rawParts) {
+        if (part.length > maxLen) {
+          if (current) {
+            chunks.push(current);
+            current = '';
+          }
+          const words = part.split(/\s+/);
+          let sub = '';
+          for (const w of words) {
+            if ((sub + ' ' + w).trim().length > maxLen) {
+              if (sub) chunks.push(sub.trim());
+              sub = w;
+            } else {
+              sub = (sub + ' ' + w).trim();
+            }
+          }
+          if (sub) chunks.push(sub.trim());
+        } else if ((current + ' ' + part).trim().length > maxLen) {
+          if (current) chunks.push(current);
+          current = part;
+        } else {
+          current = (current + ' ' + part).trim();
+        }
+      }
+      if (current) chunks.push(current);
+      return chunks;
+    }
 
     function toggleAutoTTS() {
       autoTTS = !autoTTS;
@@ -1344,11 +1438,12 @@
         if (icon) icon.innerHTML = '<i data-lucide="volume-2" style="width: 14px; height: 14px;"></i>';
         if (label) label.textContent = 'Voice: ON';
         if (btn) btn.style.background = 'rgba(255,255,255,0.22)';
+        unlockSpeechSynthesis();
       } else {
         if (icon) icon.innerHTML = '<i data-lucide="volume-x" style="width: 14px; height: 14px;"></i>';
         if (label) label.textContent = 'Voice: OFF';
         if (btn) btn.style.background = 'rgba(255,255,255,0.1)';
-        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+        stopSpeechSynthesis();
       }
       if (typeof lucide !== 'undefined') lucide.createIcons();
     }
@@ -1372,23 +1467,165 @@
     }
 
     function speakBotText(rawText) {
-      if (!('speechSynthesis' in window)) return;
-      window.speechSynthesis.cancel();
+      if (!('speechSynthesis' in window)) {
+        showAudioNotice('Text-to-Speech is not supported in this browser.');
+        return;
+      }
+      stopSpeechSynthesis();
       const cleaned = cleanTextForSpeech(rawText);
       if (!cleaned) return;
 
-      const utterance = new SpeechSynthesisUtterance(cleaned);
-      utterance.rate = 1.0;
-      utterance.pitch = 1.0;
-      utterance.lang = 'en-US';
+      const chunks = chunkTextForSpeech(cleaned, 200);
+      if (!chunks.length) return;
 
-      const voices = window.speechSynthesis.getVoices();
-      if (voices && voices.length > 0) {
-        const engVoice = voices.find(v => v.lang.startsWith('en') && (v.name.includes('Natural') || v.name.includes('Google') || v.name.includes('Microsoft') || v.name.includes('Samantha')));
-        if (engVoice) utterance.voice = engVoice;
+      const myGen = ttsGenerationId;
+      const preferredVoice = getPreferredLocalVoice();
+
+      function speakChunkAt(idx) {
+        if (myGen !== ttsGenerationId || idx >= chunks.length) {
+          activeUtterance = null;
+          return;
+        }
+        const utterance = new SpeechSynthesisUtterance(chunks[idx]);
+        utterance.rate = 1.0;
+        utterance.pitch = 1.0;
+        utterance.lang = 'en-US';
+        if (preferredVoice) utterance.voice = preferredVoice;
+
+        utterance.onend = () => {
+          if (myGen === ttsGenerationId) speakChunkAt(idx + 1);
+        };
+        utterance.onerror = (event) => {
+          if (event && (event.error === 'canceled' || event.error === 'interrupted')) return;
+          console.warn('SpeechSynthesis error:', event ? event.error : 'unknown');
+          activeUtterance = null;
+          showAudioNotice(`Voice playback unavailable (${event && event.error ? event.error : 'audio error'}).`);
+        };
+
+        activeUtterance = utterance;
+        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+        window.speechSynthesis.speak(utterance);
       }
 
-      window.speechSynthesis.speak(utterance);
+      setTimeout(() => {
+        if (myGen === ttsGenerationId) speakChunkAt(0);
+      }, 50);
+    }
+
+    let preferMediaRecorderFallback = false;
+    let mediaRecorder = null;
+    let mediaRecorderChunks = [];
+    let mediaStream = null;
+    let isMediaRecording = false;
+
+    function setMicUIActive(active, statusText) {
+      isListening = active;
+      const micBtn = document.getElementById('mic-btn');
+      const micStatus = document.getElementById('mic-status-bar');
+      if (micBtn) {
+        if (active) {
+          micBtn.style.background = '#ef4444';
+          micBtn.style.color = '#ffffff';
+          micBtn.classList.add('mic-pulsing');
+        } else {
+          micBtn.style.background = 'var(--table-stripe)';
+          micBtn.style.color = 'var(--primary)';
+          micBtn.classList.remove('mic-pulsing');
+        }
+      }
+      if (micStatus) {
+        if (statusText) {
+          micStatus.innerText = statusText;
+        }
+        micStatus.style.display = active || statusText ? 'block' : 'none';
+      }
+    }
+
+    async function startMediaRecorderFallback() {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || typeof MediaRecorder === 'undefined') {
+        showAudioNotice('Microphone recording is not supported in this browser. Please type your query.');
+        return;
+      }
+      try {
+        mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const candidates = ['audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus', 'audio/mp4'];
+        const chosenMime = candidates.find(m => MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(m)) || '';
+        mediaRecorderChunks = [];
+        mediaRecorder = chosenMime ? new MediaRecorder(mediaStream, { mimeType: chosenMime }) : new MediaRecorder(mediaStream);
+
+        mediaRecorder.ondataavailable = function (e) {
+          if (e.data && e.data.size > 0) {
+            mediaRecorderChunks.push(e.data);
+          }
+        };
+
+        mediaRecorder.onstop = async function () {
+          isMediaRecording = false;
+          if (mediaStream) {
+            mediaStream.getTracks().forEach(t => t.stop());
+            mediaStream = null;
+          }
+          const mimeType = (mediaRecorder && mediaRecorder.mimeType) || chosenMime || 'audio/webm';
+          const audioBlob = new Blob(mediaRecorderChunks, { type: mimeType });
+          mediaRecorderChunks = [];
+
+          if (!audioBlob || audioBlob.size === 0) {
+            setMicUIActive(false, '');
+            showAudioNotice('No audio was captured. Please try again.');
+            return;
+          }
+
+          setMicUIActive(false, 'Transcribing voice input...');
+          try {
+            const formData = new FormData();
+            const ext = mimeType.includes('ogg') ? 'ogg' : (mimeType.includes('mp4') ? 'mp4' : 'webm');
+            formData.append('audio', audioBlob, `recording.${ext}`);
+
+            const res = await fetch('/api/transcribe', {
+              method: 'POST',
+              headers: {
+                'X-CSRFToken': '{{ csrf_token() }}'
+              },
+              body: formData
+            });
+            const data = await res.json();
+            setMicUIActive(false, '');
+
+            if (!res.ok || !data.success) {
+              showAudioNotice((data && data.error) || 'Voice transcription failed. Please type your query.');
+              return;
+            }
+            const transcript = (data.transcript || '').trim();
+            if (!transcript) {
+              showAudioNotice('No speech detected in recording. Please tap the microphone and speak clearly.');
+              return;
+            }
+            const input = document.getElementById('chat-input');
+            if (input) {
+              input.value = transcript;
+              sendChatMessage();
+            }
+          } catch (err) {
+            console.warn('Transcription upload failed:', err);
+            setMicUIActive(false, '');
+            showAudioNotice('Voice transcription request failed. Please check your connection or type your query.');
+          }
+        };
+
+        isMediaRecording = true;
+        mediaRecorder.start();
+        setMicUIActive(true, '[RECORDING ACTIVE] Recording audio... Speak clearly, then tap microphone to send.');
+      } catch (err) {
+        console.warn('MediaRecorder start error:', err);
+        setMicUIActive(false, '');
+        if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+          showAudioNotice('Microphone permission was denied. Please allow microphone access in your browser site settings.');
+        } else if (err && err.name === 'NotFoundError') {
+          showAudioNotice('No working microphone was detected on this device.');
+        } else {
+          showAudioNotice('Unable to start microphone recording. Check browser permissions or use http://localhost:5000.');
+        }
+      }
     }
 
     function initSpeechRecognition() {
@@ -1403,15 +1640,7 @@
       rec.maxAlternatives = 1;
 
       rec.onstart = function () {
-        isListening = true;
-        const micBtn = document.getElementById('mic-btn');
-        const micStatus = document.getElementById('mic-status-bar');
-        if (micBtn) {
-          micBtn.style.background = '#ef4444';
-          micBtn.style.color = '#ffffff';
-          micBtn.classList.add('mic-pulsing');
-        }
-        if (micStatus) micStatus.style.display = 'block';
+        setMicUIActive(true, '[RECORDING ACTIVE] Listening to clinical inquiry... Speak clearly. Tap microphone to complete.');
       };
 
       rec.onresult = function (event) {
@@ -1424,47 +1653,68 @@
       };
 
       rec.onerror = function (event) {
-        console.warn("Speech recognition error:", event.error);
+        const errCode = event && event.error ? event.error : 'unknown';
+        console.warn("Speech recognition error:", errCode);
+        if (errCode === 'network') {
+          preferMediaRecorderFallback = true;
+          stopVoiceInput();
+          startMediaRecorderFallback();
+          return;
+        }
+        if (errCode === 'not-allowed' || errCode === 'service-not-allowed') {
+          const originHint = (window.location.hostname !== 'localhost' && window.location.protocol !== 'https:')
+            ? ' Open the app using http://localhost:5000 (not 0.0.0.0 or a LAN IP) and allow microphone access.'
+            : ' Please allow microphone access in your browser site settings.';
+          showAudioNotice(`Microphone permission blocked (${errCode}).${originHint}`);
+        } else if (errCode === 'audio-capture') {
+          showAudioNotice('No working microphone was detected on this device.');
+        } else if (errCode === 'no-speech') {
+          showAudioNotice('No speech detected. Please tap the microphone and speak clearly.');
+        } else if (errCode !== 'aborted') {
+          showAudioNotice(`Voice input error: ${errCode}.`);
+        }
         stopVoiceInput();
       };
 
       rec.onend = function () {
-        stopVoiceInput();
+        if (!isMediaRecording) {
+          stopVoiceInput();
+        }
       };
 
       return rec;
     }
 
     function toggleVoiceInput() {
-      if (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window)) {
-        alert("Speech recognition is not supported in this browser. Please test using Google Chrome or Microsoft Edge.");
+      if (isMediaRecording && mediaRecorder && mediaRecorder.state === 'recording') {
+        mediaRecorder.stop();
         return;
       }
 
       if (isListening) {
         if (recognition) recognition.stop();
         stopVoiceInput();
-      } else {
-        if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-        if (!recognition) recognition = initSpeechRecognition();
-        try {
-          recognition.start();
-        } catch (err) {
-          console.warn("Error starting speech recognition:", err);
-        }
+        return;
+      }
+
+      stopSpeechSynthesis();
+
+      if (preferMediaRecorderFallback || (!('webkitSpeechRecognition' in window) && !('SpeechRecognition' in window))) {
+        startMediaRecorderFallback();
+        return;
+      }
+
+      if (!recognition) recognition = initSpeechRecognition();
+      try {
+        recognition.start();
+      } catch (err) {
+        console.warn("Error starting speech recognition:", err);
+        showAudioNotice('Unable to start microphone input. Check browser permissions or use http://localhost:5000.');
       }
     }
 
     function stopVoiceInput() {
-      isListening = false;
-      const micBtn = document.getElementById('mic-btn');
-      const micStatus = document.getElementById('mic-status-bar');
-      if (micBtn) {
-        micBtn.style.background = 'var(--table-stripe)';
-        micBtn.style.color = 'var(--primary)';
-        micBtn.classList.remove('mic-pulsing');
-      }
-      if (micStatus) micStatus.style.display = 'none';
+      setMicUIActive(false, '');
     }
 
     function toggleChat(forceState) {
@@ -1480,7 +1730,7 @@
           const inp = document.getElementById('chat-input');
           if (inp) inp.focus();
         } else {
-          if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+          stopSpeechSynthesis();
           stopVoiceInput();
         }
       }
@@ -1631,7 +1881,10 @@
       const message = input ? input.value.trim() : '';
       if (!message) return;
 
-      if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+      stopSpeechSynthesis();
+      if (autoTTS) {
+        unlockSpeechSynthesis();
+      }
 
       const messagesContainer = document.getElementById('chat-messages');
       if (!messagesContainer) return;

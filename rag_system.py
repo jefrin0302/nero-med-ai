@@ -1315,7 +1315,8 @@ def is_boilerplate_or_footer(text: str, include_evidence_gap: bool = False) -> b
     if not text or not text.strip():
         return True
 
-    stripped = _strip_markdown_wrappers(text)
+    raw_trimmed = text.strip()
+    stripped = _strip_markdown_wrappers(raw_trimmed)
     no_cits = _BRACKETED_CITATION_BLOCK_RE.sub("", stripped)
     no_cits = CITATION_PATTERN.sub("", no_cits).strip()
     low = no_cits.lower()
@@ -1323,6 +1324,14 @@ def is_boilerplate_or_footer(text: str, include_evidence_gap: bool = False) -> b
 
     if not re.search(r'[a-z0-9]', low):
         return True
+
+    # Standalone markdown ATX headings (e.g. '### Dosing Protocol') without inline citation or known heading+body
+    if re.match(r'^#{1,6}\s+\S', raw_trimmed):
+        has_inline_cit = bool(_BRACKETED_CITATION_BLOCK_RE.search(raw_trimmed) or CITATION_PATTERN.search(raw_trimmed))
+        without_prefix = _strip_known_heading_prefix(stripped)
+        has_section_body = (without_prefix != stripped and bool(without_prefix.strip()))
+        if not has_inline_cit and not has_section_body:
+            return True
 
     # Bibliographic footers (Source:, Sources:, References:, Citations:)
     if re.match(r'^(?:sources?|references?|citations?)\s*:', low) or re.match(r'^(?:sources?|references?|citations?)\s*:', raw_low):
@@ -1593,6 +1602,11 @@ def split_clinical_claims(
 
     claims: List[ClinicalClaim] = []
     for raw_line in text.split("\n"):
+        if not raw_line or not raw_line.strip():
+            continue
+        if is_boilerplate_or_footer(raw_line, include_evidence_gap=include_evidence_gap):
+            continue
+
         line = _strip_markdown_wrappers(raw_line)
         if not line:
             continue

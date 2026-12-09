@@ -187,6 +187,33 @@ class TestClaimSplitterAndUnitExtractor(unittest.TestCase):
         self.assertTrue(is_boilerplate_or_footer("Evidence Gap: Not covered."))
         self.assertFalse(is_boilerplate_or_footer("Evidence Gap: Not covered.", include_evidence_gap=True))
 
+    def test_markdown_atx_heading_without_colon_excluded(self):
+        """Verifies standalone markdown ATX headings without a trailing colon (e.g. '### Dosing Protocol') are excluded."""
+        self.assertTrue(is_boilerplate_or_footer("### Dosing Protocol"))
+        self.assertTrue(is_boilerplate_or_footer("## Summary of Recommendations"))
+
+        sample = (
+            "### Dosing Protocol\n"
+            "Start D-penicillamine at 0.25 mg/day vs. trientine 750-1,000 mg/day "
+            "(e.g., in ATP7B 13q14.3 patients with urinary copper > 100 µg/24 h) [AASLD WD Guidelines.pdf, p. 12].\n"
+            "Evidence Gap: Experimental therapy not established.\n"
+            "References: AASLD WD Guidelines.pdf, p. 12"
+            + CLINICAL_CDS_NOTE
+        )
+        claims = split_clinical_claims(sample)
+        self.assertEqual(len(claims), 1)
+        self.assertNotIn("Dosing Protocol", claims[0].claim_text)
+        self.assertIn("Start D-penicillamine at 0.25 mg/day", claims[0].claim_text)
+        self.assertEqual(claims[0].citations, (("AASLD WD Guidelines.pdf", 12),))
+        self.assertEqual(
+            [(q.numeric_values, q.canonical_unit, q.comparator, q.is_range) for q in claims[0].quantities],
+            [
+                ((0.25,), "mg/day", None, False),
+                ((750.0, 1000.0), "mg/day", None, True),
+                ((100.0,), "ug/24h", ">", False),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

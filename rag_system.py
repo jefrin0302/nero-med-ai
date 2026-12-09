@@ -13,6 +13,8 @@ import logging
 import re
 import math
 import time
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
 
 # Ensure offline operation by default for local embeddings and huggingface cache
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -1120,6 +1122,526 @@ def parse_passage_header(passage: str) -> tuple:
         return (src, pg, body.strip())
 
     return ("Unknown", None, passage.strip())
+
+
+# =============================================================
+# CLINICAL CLAIM SPLITTER, CITATION & UNIT EXTRACTOR (TASK 2)
+# =============================================================
+
+CITATION_PATTERN = re.compile(
+    r'\[([A-Za-z0-9_\- \'\(\)]+\.(?:pdf|docx|txt|md)),\s*(?:p\.|pp\.|page|pages)?\s*(\d+(?:\s*[-–]\s*\d+)?)\]',
+    re.IGNORECASE
+)
+
+_BRACKETED_CITATION_BLOCK_RE = re.compile(
+    r'\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\]',
+    re.IGNORECASE
+)
+
+_CITATION_SEGMENT_RE = re.compile(
+    r'([A-Za-z0-9_\- \'\(\)]+\.(?:pdf|docx|txt|md)),?\s*(?:p\.|pp\.|page|pages)?\s*(\d+(?:\s*[-–,]\s*\d+)*)',
+    re.IGNORECASE
+)
+
+_SECTION_HEADING_PREFIXES = (
+    "direct answer",
+    "procedure / measurement",
+    "procedure/measurement",
+    "clinical interpretation & diagnostic thresholds",
+    "clinical interpretation",
+    "treatment monitoring",
+    "model assessment",
+    "clinical guidance",
+    "recommended clinical next steps",
+    "recommended urgent next steps",
+    "clinical significance",
+    "biological mechanism",
+    "pathophysiology",
+    "clinical context",
+    "clinical meaning",
+    "clinical clarification",
+    "pharmacotherapy & specialist consultation considerations",
+    "dietary copper guidance (supportive)",
+    "diagnostic confirmation & clinical monitoring",
+    "diagnostic interpretation",
+    "follow-up recommendations",
+)
+
+_BOILERPLATE_SUBSTRINGS = (
+    "clinical decision support notice",
+    "provided as educational decision support",
+    "does not constitute a definitive medical diagnosis",
+    "all diagnostic confirmations, formal leipzig evaluations",
+    "informational decision support tool and cannot prescribe",
+    "please consult a qualified gastroenterologist",
+    "according to clinical practice guidelines",
+    "do not contain sufficient evidence to answer",
+    "do not have access to any medical documents",
+    "specialized exclusively in wilson's disease clinical education",
+    "not sure what you mean. please ask a question",
+)
+
+_UNIT_CANONICAL_MAP = {
+    "mcg": "ug",
+    "ug/d": "ug/day",
+    "mg/d": "mg/day",
+    "g/d": "g/day",
+    "mg/kg/d": "mg/kg/day",
+    "pt": "points",
+    "pts": "points",
+    "point": "points",
+    "points": "points",
+    "iu/l": "u/l",
+}
+
+_UNIT_PATTERN_STR = (
+    r'(?:'
+    r'mg/kg/day|mg/kg/d|mg/kg|'
+    r'mg/24\s*hr?s?|mg/day|mg/d|mg/100\s*g|mg/d[lL]|mg/[lL]|mg|'
+    r'(?:[µμu]g|mcg)/24\s*hr?s?|(?:[µμu]g|mcg)/100\s*g|(?:[µμu]g|mcg)/d[lL]|(?:[µμu]g|mcg)/[lL]|(?:[µμu]g|mcg)/g|(?:[µμu]g|mcg)|'
+    r'[µμu]mol/24\s*hr?s?|[µμu]mol/[lL]|mmol/24\s*hr?s?|mmol/[lL]|'
+    r'g/24\s*hr?s?|g/day|g/d|g/d[lL]|g/[lL]|g|'
+    r'I?U/[lL]|kcal|%|'
+    r'(?:x|×)\s*ULN|ULN|'
+    r'points?|pts?|score|'
+    r'times\s+daily|TID|BID|QD'
+    r')'
+)
+
+_NUMBER_TOKEN_STR = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+_COMPARATOR_TOKEN_STR = r'(?:<=|>=|≤|≥|<|>|=|~|approx\.?|approximately|less\s+than|greater\s+than|at\s+least|at\s+most|no\s+more\s+than|under|below|above|over|exceeding)'
+
+_QUANTITY_WITH_UNIT_RE = re.compile(
+    rf'(?:(?P<comp>{_COMPARATOR_TOKEN_STR})\s*)?'
+    rf'(?P<num1>{_NUMBER_TOKEN_STR})'
+    rf'(?:\s*(?:[-–—]|to|and)\s*(?P<num2>{_NUMBER_TOKEN_STR}))?'
+    rf'\s*(?P<unit>{_UNIT_PATTERN_STR})(?!\w)',
+    re.IGNORECASE
+)
+
+_DIMENSIONLESS_COMP_RE = re.compile(
+    r'(?P<comp><=|>=|≤|≥|<|>)\s*'
+    rf'(?P<num1>{_NUMBER_TOKEN_STR})'
+    rf'(?:\s*(?:[-–—]|to)\s*(?P<num2>{_NUMBER_TOKEN_STR}))?(?!\w|%|/|,\d|\.\d)',
+    re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class ExtractedQuantity:
+    """Structured representation of a clinical numeric value, range, comparator, and normalized unit."""
+    raw_text: str
+    numeric_values: Tuple[float, ...]
+    comparator: Optional[str]
+    is_range: bool
+    unit: str
+    canonical_unit: str
+    start_char: int
+    end_char: int
+
+
+@dataclass(frozen=True)
+class ClinicalClaim:
+    """Structured clinical claim parsed from a RAG response with citations and extracted quantities."""
+    claim_index: int
+    raw_sentence: str
+    claim_text: str
+    canonical_tokens: Tuple[str, ...]
+    citations: Tuple[Tuple[str, int], ...]
+    quantities: Tuple[ExtractedQuantity, ...]
+    has_citation: bool
+
+
+def _strip_markdown_wrappers(text: str) -> str:
+    """Strips markdown emphasis, backticks, heading hashes, and leading bullet/list markers."""
+    s = (text or "").strip()
+    s = s.replace("**", "").replace("*", "").replace("`", "")
+    s = re.sub(r'^#{1,6}\s*', '', s)
+    s = re.sub(r'^[•\-\+]+\s+', '', s)
+    s = re.sub(r'^\d+\.\s+', '', s)
+    return s.strip()
+
+
+def _normalize_comparator(comp: Optional[str]) -> Optional[str]:
+    """Normalizes symbolic and verbal comparators into standard relational operators."""
+    if not comp:
+        return None
+    c = re.sub(r'\s+', ' ', comp.strip().lower()).rstrip('.')
+    mapping = {
+        "<=": "<=",
+        "≤": "<=",
+        "at most": "<=",
+        "no more than": "<=",
+        ">=": ">=",
+        "≥": ">=",
+        "at least": ">=",
+        "<": "<",
+        "under": "<",
+        "below": "<",
+        "less than": "<",
+        ">": ">",
+        "above": ">",
+        "over": ">",
+        "exceeding": ">",
+        "greater than": ">",
+        "=": "=",
+        "~": "~",
+        "approx": "~",
+        "approximately": "~",
+    }
+    return mapping.get(c, c)
+
+
+def _canonicalize_unit(unit: str) -> str:
+    """Normalizes clinical and dietary units (e.g. 'µg/24 h' -> 'ug/24h', 'mg/dL' -> 'mg/dl')."""
+    if not unit:
+        return ""
+    u = unit.strip().lower()
+    u = u.replace("µ", "u").replace("μ", "u").replace("×", "x")
+    u = re.sub(r'\s+', ' ', u)
+    u = re.sub(r'/24\s*hr?s?', '/24h', u)
+    u = re.sub(r'/100\s*g', '/100g', u)
+    u = re.sub(r'x\s+uln', 'x uln', u)
+    if u.startswith("mcg"):
+        u = "ug" + u[3:]
+    return _UNIT_CANONICAL_MAP.get(u, u)
+
+
+def is_boilerplate_or_footer(text: str, include_evidence_gap: bool = False) -> bool:
+    """
+    Returns True if text is a CDS disclaimer, bibliographic footer, divider, or
+    non-substantive structural heading rather than a clinical claim.
+    """
+    if not text or not text.strip():
+        return True
+
+    stripped = _strip_markdown_wrappers(text)
+    no_cits = _BRACKETED_CITATION_BLOCK_RE.sub("", stripped)
+    no_cits = CITATION_PATTERN.sub("", no_cits).strip()
+    low = no_cits.lower()
+    raw_low = stripped.lower()
+
+    if not re.search(r'[a-z0-9]', low):
+        return True
+
+    # Bibliographic footers (Source:, Sources:, References:, Citations:)
+    if re.match(r'^(?:sources?|references?|citations?)\s*:', low) or re.match(r'^(?:sources?|references?|citations?)\s*:', raw_low):
+        return True
+
+    # Evidence Gap meta-lines
+    if re.match(r'^evidence\s+gap\s*:', low):
+        return not include_evidence_gap
+
+    # Known CDS disclaimers, referral boilerplate, and lead-ins
+    if any(phrase in low for phrase in _BOILERPLATE_SUBSTRINGS):
+        return True
+
+    # Standalone structural headings (ending with ':' or '(Decision Support)' with no body)
+    if low.endswith(":") and len(low) <= 120:
+        return True
+    if "(decision support)" in low and len(low.split()) <= 12:
+        return True
+
+    # Bare section label without substantive body
+    for prefix in _SECTION_HEADING_PREFIXES:
+        if low == prefix or low == f"{prefix}:":
+            return True
+
+    return False
+
+
+def extract_claim_citations(text: str, approved_docs: Optional[List[str]] = None) -> List[Tuple[str, int]]:
+    """
+    Extracts ordered, deduplicated (source_filename, page_number) pairs from claim text.
+    Supports single citations ([doc.pdf, p. 8]), page ranges ([doc.pdf, pp. 8-10]),
+    comma-separated page lists ([doc.pdf, pp. 8, 12]), and multi-source bracket blocks.
+    """
+    if not text:
+        return []
+
+    found: List[Tuple[str, int]] = []
+    seen = set()
+
+    def _add(fname: str, page: int) -> None:
+        key = (fname.lower(), page)
+        if key not in seen:
+            seen.add(key)
+            found.append((fname, page))
+
+    for block_m in _BRACKETED_CITATION_BLOCK_RE.finditer(text):
+        block = block_m.group(0)[1:-1]
+        for seg in block.split(";"):
+            for seg_m in _CITATION_SEGMENT_RE.finditer(seg):
+                fname = seg_m.group(1).strip()
+                pages_expr = seg_m.group(2).strip()
+                for part in pages_expr.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    # For ranges like 8-10, preserve start page consistently with evaluator
+                    start_str = re.split(r'[-–]', part)[0].strip()
+                    if start_str.isdigit():
+                        _add(fname, int(start_str))
+
+    if not found and approved_docs:
+        doc_map = {d.lower(): d for d in approved_docs}
+        for fname_low, page in MedicalRAGSystem._extract_citations(text, approved_docs):
+            _add(doc_map.get(fname_low, fname_low), page)
+
+    return found
+
+
+def _mask_non_clinical_numbers(text: str) -> str:
+    """Replaces citations, passage headers, chromosome loci, and 24-hour modifiers with spaces of equal length."""
+    masked = text
+    mask_patterns = [
+        r'\[Source:\s*[^|\]]+\|\s*Page:\s*\d+\s*\]',
+        r'\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\]',
+        r'(?:^|[\s(,;])(?:pp?\.?|pages?)\s*\d+(?:\s*[-–,]\s*\d+)*',
+        r'\b\d{1,2}[pq]\d+(?:\.\d+)?\b',
+        r'\b24\s*[-]?\s*(?:h|hr|hrs|hour|hours)\b(?=\s+(?:urin|cu\b|copper|collect|excret))',
+        r'^\s*\d+\.\s+',
+    ]
+    for pat in mask_patterns:
+        masked = re.sub(
+            pat,
+            lambda m: " " * len(m.group(0)),
+            masked,
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
+    return masked
+
+
+def extract_numbers_and_units(text: str) -> List[ExtractedQuantity]:
+    """
+    Extracts clinical numbers, ranges, comparators, and normalized units from text while
+    ignoring citation page numbers, chromosome loci, and leading list ordinals.
+    """
+    if not text:
+        return []
+
+    masked = _mask_non_clinical_numbers(text)
+    quantities: List[ExtractedQuantity] = []
+    occupied_spans: List[Tuple[int, int]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied_spans)
+
+    def _parse_num(num_str: str) -> float:
+        return float(num_str.replace(",", ""))
+
+    for m in _QUANTITY_WITH_UNIT_RE.finditer(masked):
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        comp = _normalize_comparator(m.group("comp"))
+        n1 = _parse_num(m.group("num1"))
+        n2_raw = m.group("num2")
+        vals = (n1, _parse_num(n2_raw)) if n2_raw else (n1,)
+        unit_raw = re.sub(r'\s+', ' ', m.group("unit").strip())
+        occupied_spans.append((s, e))
+        quantities.append(
+            ExtractedQuantity(
+                raw_text=text[s:e].strip(),
+                numeric_values=vals,
+                comparator=comp,
+                is_range=n2_raw is not None,
+                unit=unit_raw,
+                canonical_unit=_canonicalize_unit(unit_raw),
+                start_char=s,
+                end_char=e,
+            )
+        )
+
+    for m in _DIMENSIONLESS_COMP_RE.finditer(masked):
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        comp = _normalize_comparator(m.group("comp"))
+        n1 = _parse_num(m.group("num1"))
+        n2_raw = m.group("num2")
+        vals = (n1, _parse_num(n2_raw)) if n2_raw else (n1,)
+        occupied_spans.append((s, e))
+        quantities.append(
+            ExtractedQuantity(
+                raw_text=text[s:e].strip(),
+                numeric_values=vals,
+                comparator=comp,
+                is_range=n2_raw is not None,
+                unit="",
+                canonical_unit="",
+                start_char=s,
+                end_char=e,
+            )
+        )
+
+    quantities.sort(key=lambda q: q.start_char)
+    return quantities
+
+
+def _strip_cds_disclaimer_block(text: str) -> str:
+    """Removes trailing or inline Clinical Decision Support Notice blocks."""
+    cleaned = re.sub(
+        r'(?is)\n*\s*(?:•\s*)?Clinical Decision Support Notice:\s*.*?(?=\n\s*(?:Sources?:|Evidence Gap:|$)|\Z)',
+        '',
+        text,
+    )
+    return cleaned
+
+
+def _strip_known_heading_prefix(line: str) -> str:
+    """Strips known structural heading prefixes (e.g. 'DIRECT ANSWER: ...') when substantive text follows."""
+    m = re.match(r'^([A-Za-z][A-Za-z0-9\s&/\-\(\)]{2,60}):\s*(.*)$', line)
+    if not m:
+        return line
+    label = m.group(1).strip().lower()
+    rest = m.group(2).strip()
+    if label in _SECTION_HEADING_PREFIXES:
+        return rest
+    return line
+
+
+def _split_protected_sentences(text: str) -> List[str]:
+    """
+    Splits a paragraph/bullet into sentences while shielding bracketed citations,
+    decimal numbers, clinical abbreviations, and parenthetical semicolons.
+    """
+    if not text or not text.strip():
+        return []
+
+    placeholders = {}
+    counter = 0
+
+    def _mask(pattern: str, src: str, flags: int = 0) -> str:
+        nonlocal counter
+
+        def _repl(m):
+            nonlocal counter
+            key = f"__CLAIM_PH_{counter}__"
+            counter += 1
+            placeholders[key] = m.group(0)
+            return key
+
+        return re.sub(pattern, _repl, src, flags=flags)
+
+    protected = _mask(r'\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\]', text, flags=re.IGNORECASE)
+    protected = _mask(r'\([^()]*;[^()]*\)', protected)
+    protected = _mask(r'\d+\.\d+', protected)
+
+    abbrevs = [
+        "e.g.", "i.e.", "vs.", "fig.", "tab.", "no.", "dr.", "prof.",
+        "et al.", "al.", "approx.", "ca.", "ref.", "u.s.", "pp.", "p."
+    ]
+    for ab in abbrevs:
+        protected = re.sub(
+            r'(?<!\w)' + re.escape(ab),
+            lambda m: m.group(0).replace(".", "___CDOT___"),
+            protected,
+            flags=re.IGNORECASE,
+        )
+    for unit_ab in ("mg.", "kg."):
+        protected = re.sub(
+            r'(?<!\w)' + re.escape(unit_ab) + r'(?!\s+[A-Z])',
+            lambda m: m.group(0).replace(".", "___CDOT___"),
+            protected,
+            flags=re.IGNORECASE,
+        )
+
+    parts = re.split(r'(?<=[.!?;])\s+', protected)
+    restored: List[str] = []
+    for part in parts:
+        s = part.replace("___CDOT___", ".")
+        # Restore nested placeholders up to 2 passes
+        for _ in range(2):
+            for key, orig in placeholders.items():
+                if key in s:
+                    s = s.replace(key, orig)
+        s = s.strip()
+        if not s:
+            continue
+        # If a trailing segment is purely bracketed citation(s), attach it to the previous sentence
+        without_cits = _BRACKETED_CITATION_BLOCK_RE.sub("", s).strip(" .;,:")
+        if not without_cits and restored:
+            restored[-1] = f"{restored[-1]} {s}"
+        else:
+            restored.append(s)
+    return restored
+
+
+def split_clinical_claims(
+    response_text: str,
+    approved_docs: Optional[List[str]] = None,
+    include_evidence_gap: bool = False,
+) -> List[ClinicalClaim]:
+    """
+    Splits a RAG response into structured ClinicalClaim objects, excluding CDS disclaimers,
+    bibliographic footers, structural headings, and (by default) Evidence Gap meta-lines.
+    """
+    if not response_text or not response_text.strip():
+        return []
+
+    text = response_text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _strip_cds_disclaimer_block(text)
+
+    # Rejoin wrapped trailing citations appearing on the next line after a claim
+    text = re.sub(
+        r'([^\n])\n\s*(\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\])',
+        r'\1 \2',
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    claims: List[ClinicalClaim] = []
+    for raw_line in text.split("\n"):
+        line = _strip_markdown_wrappers(raw_line)
+        if not line:
+            continue
+        if is_boilerplate_or_footer(line, include_evidence_gap=include_evidence_gap):
+            continue
+
+        line = _strip_known_heading_prefix(line)
+        if not line or is_boilerplate_or_footer(line, include_evidence_gap=include_evidence_gap):
+            continue
+
+        if include_evidence_gap:
+            line = re.sub(r'^evidence\s+gap\s*:\s*', '', line, flags=re.IGNORECASE).strip()
+
+        for sent in _split_protected_sentences(line):
+            sent_clean = _strip_markdown_wrappers(sent)
+            if not sent_clean or is_boilerplate_or_footer(sent_clean, include_evidence_gap=include_evidence_gap):
+                continue
+
+            cits = extract_claim_citations(sent_clean, approved_docs=approved_docs)
+            claim_body = _BRACKETED_CITATION_BLOCK_RE.sub("", sent_clean)
+            claim_body = CITATION_PATTERN.sub("", claim_body)
+            claim_body = re.sub(r'\s{2,}', ' ', claim_body).strip()
+            claim_body = re.sub(r'\s+([.,;:])', r'\1', claim_body)
+
+            if not re.search(r'[a-z0-9]{2,}', claim_body, re.IGNORECASE):
+                continue
+            if is_boilerplate_or_footer(claim_body, include_evidence_gap=include_evidence_gap):
+                continue
+
+            tokens = tuple(
+                _canonical_token(t)
+                for t in re.findall(r'[a-z0-9]+', claim_body.lower())
+                if len(t) > 1
+            )
+            quantities = tuple(extract_numbers_and_units(claim_body))
+
+            claims.append(
+                ClinicalClaim(
+                    claim_index=len(claims) + 1,
+                    raw_sentence=sent_clean,
+                    claim_text=claim_body,
+                    canonical_tokens=tokens,
+                    citations=tuple(cits),
+                    quantities=quantities,
+                    has_citation=len(cits) > 0,
+                )
+            )
+
+    return claims
 
 
 def _split_into_sentences(text: str) -> list:

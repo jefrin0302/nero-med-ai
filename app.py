@@ -122,6 +122,7 @@ from database import (
     get_lab_report_by_id,
     get_latest_lab_report_for_patient,
     get_patient_comparison_data,
+    get_patient_longitudinal_series,
     DEFAULT_DB_PATH
 )
 from lab_import import (
@@ -152,7 +153,16 @@ logger = logging.getLogger("wilson_app")
 
 app = Flask(__name__)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
+app.config['SEND_FILE_MAX_AGE_DEFAULT'] = 0
 app.jinja_env.auto_reload = True
+
+@app.after_request
+def add_no_cache_headers(response):
+    if request.path.startswith('/static/'):
+        response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+        response.headers['Pragma'] = 'no-cache'
+        response.headers['Expires'] = '0'
+    return response
 
 # Production Security Configuration: Fail-Safe Secret Key & Secure Cookie Enforcement
 DEV_SECRET_KEY = "wilson-neuromed-clinical-dev-secret-key-change-in-prod"
@@ -206,11 +216,12 @@ rag_assistant = MedicalRAGSystem()
 ARTIFACT_DIR = "wilson_artifacts"
 
 preprocessor = None
-svm = None
-logreg = None
-meta = None
+xgb_model = None
+svm_model = None
+rf_model = None
+logreg_model = None
+meta_model = None
 calibrator = None
-bilstm = None
 shap_background = None
 ensemble_explainer = None
 
@@ -227,59 +238,39 @@ try:
     preprocessor = safe_load_artifact(os.path.join(ARTIFACT_DIR, "preprocessor.joblib"))
     if preprocessor is not None and not hasattr(preprocessor, '_name_to_fitted_passthrough'):
         preprocessor._name_to_fitted_passthrough = {}
-    svm = safe_load_artifact(os.path.join(ARTIFACT_DIR, "svm.joblib"))
-    rf = safe_load_artifact(os.path.join(ARTIFACT_DIR, "rf.joblib"))
-    logreg = safe_load_artifact(os.path.join(ARTIFACT_DIR, "logreg_base.joblib"))
-    meta = safe_load_artifact(os.path.join(ARTIFACT_DIR, "meta_model.joblib"))
+    xgb_model = safe_load_artifact(os.path.join(ARTIFACT_DIR, "xgb.joblib"))
+    svm_model = safe_load_artifact(os.path.join(ARTIFACT_DIR, "svm.joblib"))
+    rf_model = safe_load_artifact(os.path.join(ARTIFACT_DIR, "rf.joblib"))
+    logreg_model = safe_load_artifact(os.path.join(ARTIFACT_DIR, "logreg_base.joblib"))
+    meta_model = safe_load_artifact(os.path.join(ARTIFACT_DIR, "meta_model.joblib"))
     calibrator = safe_load_artifact(os.path.join(ARTIFACT_DIR, "calibrator.joblib"))
     shap_background = safe_load_artifact(os.path.join(ARTIFACT_DIR, "shap_background.joblib"))
 
-    # Load Bi-LSTM
-    keras_path = os.path.join(ARTIFACT_DIR, "bilstm_model.keras")
-    h5_path = os.path.join(ARTIFACT_DIR, "bilstm_model.h5")
-    bilstm_target = keras_path if os.path.exists(keras_path) else (h5_path if os.path.exists(h5_path) else None)
-    if bilstm_target:
-        try:
-            from tensorflow.keras.models import load_model
-            bilstm = load_model(bilstm_target)
-            logger.info("Bi-LSTM loaded successfully from %s", bilstm_target)
-        except Exception as e:
-            logger.warning("Bi-LSTM loading failed: %s", e)
-
-    logger.info("Artifacts loaded: preproc=%s svm=%s rf=%s logreg=%s meta=%s calibrator=%s bilstm=%s shap_bg=%s",
-                preprocessor is not None, svm is not None, rf is not None, logreg is not None, meta is not None, calibrator is not None, bilstm is not None, shap_background is not None)
+    logger.info("Artifacts loaded: preproc=%s xgb=%s svm=%s rf=%s logreg=%s meta=%s calibrator=%s shap_bg=%s",
+                preprocessor is not None, xgb_model is not None, svm_model is not None, rf_model is not None,
+                logreg_model is not None, meta_model is not None, calibrator is not None, shap_background is not None)
 except Exception as e:
     logger.exception("Artifact loading failed: %s", e)
 
 def models_ready():
-    return preprocessor is not None and svm is not None and logreg is not None and meta is not None
+    return all(m is not None for m in [preprocessor, xgb_model, logreg_model, rf_model, svm_model, meta_model])
 
 def full_ensemble_predict_proba(X_matrix):
     """
-    Evaluates the complete multi-model ensemble pipeline:
-    Bi-LSTM + SVM + Random Forest + Logistic Regression -> Stacking Meta-Classifier.
+    Evaluates the complete 4-model ensemble pipeline:
+    XGBoost + Logistic Regression + Random Forest + SVM -> Stacking Meta-Classifier -> Isotonic Calibration.
     Returns (N,) array of consensus Wilson Disease probabilities for input rows.
     """
-    svm_p = svm.predict_proba(X_matrix)[:, 1]
-    log_p = logreg.predict_proba(X_matrix)[:, 1]
-    rf_p = rf.predict_proba(X_matrix)[:, 1] if rf is not None else (svm_p + log_p) / 2.0
-    if bilstm is not None:
-        X_lstm = X_matrix.reshape((X_matrix.shape[0], X_matrix.shape[1], 1))
-        bilstm_p = bilstm.predict(X_lstm, verbose=0).ravel()
-    else:
-        bilstm_p = (svm_p + log_p) / 2.0
+    p_xgb = xgb_model.predict_proba(X_matrix)[:, 1] if xgb_model is not None else np.zeros(X_matrix.shape[0])
+    p_log = logreg_model.predict_proba(X_matrix)[:, 1] if logreg_model is not None else np.zeros(X_matrix.shape[0])
+    p_rf = rf_model.predict_proba(X_matrix)[:, 1] if rf_model is not None else np.zeros(X_matrix.shape[0])
+    p_svm = svm_model.predict_proba(X_matrix)[:, 1] if svm_model is not None else np.zeros(X_matrix.shape[0])
 
-    n_feat = getattr(meta, "n_features_in_", 2)
-    if n_feat == 4:
-        stacked = np.column_stack([bilstm_p, svm_p, rf_p, log_p])
-    elif n_feat == 3:
-        stacked = np.column_stack([bilstm_p, svm_p, log_p])
-    else:
-        stacked = np.column_stack([svm_p, log_p])
+    stacked = np.column_stack([p_xgb, p_log, p_rf, p_svm])
 
     if calibrator is not None:
         return calibrator.predict_proba(stacked)[:, 1]
-    return meta.predict_proba(stacked)[:, 1]
+    return meta_model.predict_proba(stacked)[:, 1]
 
 # Initialize Ensemble KernelExplainer at application startup
 if shap_background is not None and models_ready():
@@ -417,58 +408,22 @@ def create_shap_plots(explainer, shap_values, X, feature_names):
 # Safe SHAP + Prediction (Approach B: Full Ensemble KernelExplainer + Pure Patient Data)
 # ============================
 def safe_shap_and_predict(df_raw):
-    bilstm_prob = None
-    svm_prob = None
-    log_prob = None
-    final_prob = None
-
-    # 1. Transform raw patient data (pure patient values)
+    # 1. Transform raw patient data with Robust preprocessor (Median + RobustScaler + OneHotEncoder)
     X = preprocessor.transform(df_raw)
 
-    # 2. Existing multi-model ensemble prediction pipeline
-    svm_p = float(svm.predict_proba(X)[:, 1][0])
-    log_p = float(logreg.predict_proba(X)[:, 1][0])
-    svm_prob = svm_p
-    log_prob = log_p
+    # 2. 4-Model Ensemble Prediction Pipeline
+    xgb_p = float(xgb_model.predict_proba(X)[:, 1][0]) if xgb_model is not None else 0.5
+    log_p = float(logreg_model.predict_proba(X)[:, 1][0]) if logreg_model is not None else 0.5
+    rf_p = float(rf_model.predict_proba(X)[:, 1][0]) if rf_model is not None else 0.5
+    svm_p = float(svm_model.predict_proba(X)[:, 1][0]) if svm_model is not None else 0.5
 
-    # Compute Bi-LSTM prediction if model is available
-    if bilstm is not None:
-        try:
-            X_lstm = X.reshape((X.shape[0], X.shape[1], 1))
-            bilstm_p = float(bilstm.predict(X_lstm, verbose=0).ravel()[0])
-            bilstm_prob = bilstm_p
-        except Exception as e:
-            logger.warning("Bi-LSTM prediction failed: %s", e)
-            bilstm_p = (svm_p + log_p) / 2.0
-            bilstm_prob = None
-    else:
-        bilstm_p = (svm_p + log_p) / 2.0
-        bilstm_prob = None
-
-    # Compute Random Forest prediction if model is available
-    rf_prob = None
-    if rf is not None:
-        try:
-            rf_p = float(rf.predict_proba(X)[:, 1][0])
-            rf_prob = rf_p
-        except Exception as e:
-            logger.warning("Random Forest prediction failed: %s", e)
-            rf_p = (svm_p + log_p) / 2.0
-    else:
-        rf_p = (svm_p + log_p) / 2.0
-
-    n_feat = getattr(meta, "n_features_in_", 2)
-    if n_feat == 4:
-        stacked = np.column_stack([[bilstm_p], [svm_p], [rf_p], [log_p]])
-    elif n_feat == 3:
-        stacked = np.column_stack([[bilstm_p], [svm_p], [log_p]])
-    else:
-        stacked = np.column_stack([[svm_p], [log_p]])
+    # 4-model probability stack
+    stacked = np.column_stack([[xgb_p], [log_p], [rf_p], [svm_p]])
 
     if calibrator is not None:
         final_prob = float(calibrator.predict_proba(stacked)[0][1])
     else:
-        final_prob = float(meta.predict_proba(stacked)[0][1])
+        final_prob = float(meta_model.predict_proba(stacked)[0][1])
     final_pred = int(final_prob >= 0.5)
 
     def _pct(val):
@@ -483,10 +438,10 @@ def safe_shap_and_predict(df_raw):
             return None
 
     model_breakdown = {
-        "bilstm": _pct(bilstm_prob),
-        "svm": _pct(svm_prob),
-        "rf": _pct(rf_prob),
-        "logreg": _pct(log_prob)
+        "xgb": _pct(xgb_p),
+        "logreg": _pct(log_p),
+        "rf": _pct(rf_p),
+        "svm": _pct(svm_p)
     }
 
     # 3. Deterministic Full-Ensemble SHAP Explanation (Authentic patient data, zero noise)
@@ -532,13 +487,6 @@ def login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "clinician":
-                return redirect(url_for("about"))
-            elif role == "lab_staff":
-                return redirect(url_for("home"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
             return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
@@ -621,13 +569,6 @@ def login():
     # Validate next_url to prevent open redirect attacks
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
-
-    if user["role"] == "admin":
-        return redirect(url_for("admin_dashboard"))
-    elif user["role"] == "lab_staff":
-        return redirect(url_for("home"))
-    elif user["role"] == "clinician":
-        return redirect(url_for("about"))
 
     return redirect(url_for("home"))
 
@@ -723,14 +664,7 @@ def change_password():
         if request.is_json:
             return jsonify({"success": True, "message": "Password changed successfully."}), 200
 
-        role = session.get("role")
-        if role == "clinician":
-            return redirect(url_for("about"))
-        elif role == "lab_staff":
-            return redirect(url_for("about"))
-        elif role == "admin":
-            return redirect(url_for("admin_dashboard"))
-        return redirect(url_for("about"))
+        return redirect(url_for("home"))
 
     return render_template("change_password.html")
 
@@ -748,12 +682,7 @@ def admin_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role in ("clinician", "lab_staff"):
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("admin_login.html", next_url=next_url, message=msg)
@@ -865,7 +794,7 @@ def admin_login():
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
 
-    return redirect(url_for("admin_dashboard"))
+    return redirect(url_for("home"))
 
 
 @app.route("/lab/login", methods=["GET", "POST"])
@@ -878,14 +807,7 @@ def lab_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "lab_staff":
-                return redirect(url_for("home"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role == "clinician":
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("lab_login.html", next_url=next_url, message=msg)
@@ -1000,6 +922,130 @@ def lab_login():
     return redirect(url_for("home"))
 
 
+@app.route("/technician/login", methods=["GET", "POST"])
+def technician_login():
+    """
+    Dedicated RAG Systems Technician & MLOps login portal.
+    Restricted strictly to users with role == 'technician'.
+    Includes rate-limiting, CSRF protection, and audit logging.
+    """
+    if request.method == "GET":
+        if "user_id" in session:
+            return redirect(url_for("home"))
+        next_url = request.args.get("next") or ""
+        msg = request.args.get("message")
+        return render_template("technician_login.html", next_url=next_url, message=msg)
+
+    # POST - Technician Authentication
+    if request.is_json:
+        data = request.get_json(silent=True) or {}
+        username = (data.get("username") or "").strip()
+        password = data.get("password") or ""
+        next_url = data.get("next") or ""
+    else:
+        username = (request.form.get("username") or "").strip()
+        password = request.form.get("password") or ""
+        next_url = (request.form.get("next") or request.args.get("next") or "").strip()
+
+    client_ip = get_client_ip()
+    db_path = get_active_db_path()
+
+    # Rate limiting
+    allowed, remaining_sec = check_login_rate_limit(client_ip, username)
+    if not allowed:
+        log_audit_event(
+            action="TECHNICIAN_LOGIN_RATE_LIMITED",
+            status="DENIED",
+            username=username,
+            ip_address=client_ip,
+            details=f"Technician rate limit exceeded: locked for {remaining_sec} seconds",
+            db_path=db_path
+        )
+        msg = f"Too many failed technician login attempts. Temporarily locked for {remaining_sec} seconds."
+        if request.is_json:
+            return jsonify({"success": False, "error": msg, "locked": True, "remaining_seconds": remaining_sec}), 429
+        return render_template("technician_login.html", error=msg, next_url=next_url), 429
+
+    # CSRF validation
+    if not request.is_json and app.config.get("WTF_CSRF_ENABLED", True) and not app.config.get("TESTING", False):
+        token = request.form.get("csrf_token")
+        if not validate_csrf_token(token):
+            log_audit_event(
+                action="TECHNICIAN_CSRF_VALIDATION_FAILED",
+                status="DENIED",
+                username=username,
+                ip_address=client_ip,
+                details="Invalid or missing CSRF token on /technician/login",
+                db_path=db_path
+            )
+            return render_template("technician_login.html", error="Invalid security token. Please refresh and try again.", next_url=next_url), 400
+
+    # Credential verification
+    user = verify_user_credentials(username, password, db_path=db_path)
+    if not user:
+        record_failed_login(client_ip, username)
+        log_audit_event(
+            action="TECHNICIAN_LOGIN_FAILED",
+            status="DENIED",
+            username=username,
+            ip_address=client_ip,
+            details="Invalid Technician username or password",
+            db_path=db_path
+        )
+        err_msg = "Invalid Technician console username or password."
+        if request.is_json:
+            return jsonify({"success": False, "error": err_msg}), 401
+        return render_template("technician_login.html", error=err_msg, next_url=next_url), 401
+
+    # Verify role == 'technician'
+    if user["role"] != "technician":
+        record_failed_login(client_ip, username)
+        log_audit_event(
+            action="TECHNICIAN_PORTAL_NON_TECH_ATTEMPT",
+            status="DENIED",
+            username=username,
+            user_id=user["user_id"],
+            ip_address=client_ip,
+            details=f"User with role '{user['role']}' attempted to access Technician console",
+            db_path=db_path
+        )
+        err_msg = "Access restricted: This console is strictly for RAG systems technicians and MLOps engineers."
+        if request.is_json:
+            return jsonify({"success": False, "error": err_msg}), 403
+        return render_template("technician_login.html", error=err_msg, next_url=next_url), 403
+
+    # Authentication successful
+    clear_failed_logins(client_ip, username)
+    session.clear()
+    session["user_id"] = user["user_id"]
+    session["username"] = user["username"]
+    session["role"] = user["role"]
+    session["full_name"] = user["full_name"]
+    session["last_active"] = time.time()
+    generate_csrf_token()
+
+    log_audit_event(
+        action="TECHNICIAN_LOGIN_SUCCESS",
+        status="SUCCESS",
+        username=user["username"],
+        user_id=user["user_id"],
+        ip_address=client_ip,
+        details="RAG Systems Technician authenticated successfully",
+        db_path=db_path
+    )
+
+    if request.is_json:
+        return jsonify({"success": True, "user": user, "message": "Technician authenticated successfully"}), 200
+
+    if user.get("must_change_password") == 1:
+        return redirect(url_for("change_password"))
+
+    if next_url and is_safe_redirect_url(next_url):
+        return redirect(next_url)
+
+    return redirect(url_for("home"))
+
+
 @app.route("/admin/dashboard", methods=["GET"])
 @roles_required("admin")
 def admin_dashboard():
@@ -1047,10 +1093,11 @@ def admin_dashboard():
         patients=recent_patients,
         meta_info=meta_info,
         artifacts_status={
-            "svm": svm is not None,
-            "logreg": logreg is not None,
-            "bilstm": bilstm is not None,
-            "meta": meta is not None,
+            "xgb": xgb_model is not None,
+            "svm": svm_model is not None,
+            "rf": rf_model is not None,
+            "logreg": logreg_model is not None,
+            "meta": meta_model is not None,
             "calibrator": calibrator is not None,
             "preprocessor": preprocessor is not None,
             "shap_explainer": ensemble_explainer is not None,
@@ -1289,10 +1336,11 @@ def api_admin_model_governance():
 
     governance_data = {
         "models_status": {
-            "svm": svm is not None,
-            "logreg": logreg is not None,
-            "bilstm": bilstm is not None,
-            "meta_stacker": meta is not None,
+            "xgb": xgb_model is not None,
+            "svm": svm_model is not None,
+            "rf": rf_model is not None,
+            "logreg": logreg_model is not None,
+            "meta_stacker": meta_model is not None,
             "calibrator": calibrator is not None,
             "preprocessor": preprocessor is not None,
             "shap_explainer": ensemble_explainer is not None
@@ -1582,6 +1630,12 @@ def patient_compare_view(patient_id):
             db_path=db_path
         )
 
+        longitudinal_series = get_patient_longitudinal_series(
+            patient_id=patient_id,
+            comparison_type=comp_type,
+            db_path=db_path
+        )
+
         all_assessments = get_patient_history(patient_id, db_path=db_path)
         all_lab_reports = get_lab_reports(patient_id=patient_id, db_path=db_path)
 
@@ -1589,6 +1643,7 @@ def patient_compare_view(patient_id):
             "patient_compare.html",
             patient=patient,
             comparison=comparison,
+            longitudinal_series=longitudinal_series,
             comp_type=comp_type,
             id1=id1,
             id2=id2,
@@ -1620,6 +1675,24 @@ def api_patient_compare(patient_id):
         return jsonify({"success": True, "comparison": data})
     except Exception as e:
         logger.exception("API compare error for %s: %s", patient_id, e)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/patient/<patient_id>/longitudinal", methods=["GET"])
+@roles_required("admin", "clinician", "lab_staff")
+def api_patient_longitudinal(patient_id):
+    """API endpoint returning multi-visit longitudinal comparison series and trend statistics."""
+    try:
+        db_path = get_active_db_path()
+        comp_type = request.args.get("type", "assessment")
+        data = get_patient_longitudinal_series(
+            patient_id=patient_id,
+            comparison_type=comp_type,
+            db_path=db_path
+        )
+        return jsonify({"success": True, "longitudinal": data}), 200
+    except Exception as e:
+        logger.exception("API longitudinal error for %s: %s", patient_id, e)
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -1703,11 +1776,15 @@ def patient_history_view(patient_id):
         
         history = get_patient_history(patient_id, db_path)
         lab_reports = get_lab_reports(patient_id=patient_id, db_path=db_path)
+        longitudinal_assessments = get_patient_longitudinal_series(patient_id, comparison_type="assessment", db_path=db_path)
+        longitudinal_lab = get_patient_longitudinal_series(patient_id, comparison_type="lab", db_path=db_path)
         return render_template(
             "patient_history.html",
             patient=patient,
             history=history,
-            lab_reports=lab_reports
+            lab_reports=lab_reports,
+            longitudinal_assessments=longitudinal_assessments,
+            longitudinal_lab=longitudinal_lab
         )
     except Exception as e:
         logger.exception("Error retrieving patient history for %s: %s", patient_id, e)
@@ -1841,6 +1918,7 @@ def historical_assessment_report(assessment_id):
                 return None
 
         model_breakdown = {
+            "xgb": _parse_model_pct(assessment.get("xgb_prob")),
             "svm": _parse_model_pct(assessment.get("svm_prob")),
             "rf": _parse_model_pct(assessment.get("rf_prob")),
             "logreg": _parse_model_pct(assessment.get("logreg_prob")),
@@ -1863,6 +1941,8 @@ def historical_assessment_report(assessment_id):
         except Exception:
             pass
 
+        longitudinal_data = get_patient_longitudinal_series(assessment["patient_id"], db_path=db_path)
+
         return render_template(
             "result.html",
             prediction_text=pred_text,
@@ -1881,7 +1961,8 @@ def historical_assessment_report(assessment_id):
             assessment_date=formatted_date,
             is_historical=True,
             stored_leipzig_score=assessment.get("leipzig_score"),
-            model_version=assessment.get("model_version") or "v1.0.0"
+            model_version=assessment.get("model_version") or "v1.0.0",
+            longitudinal_data=longitudinal_data
         )
     except Exception as e:
         logger.exception("Error rendering historical assessment report #%s: %s", assessment_id, e)
@@ -2074,6 +2155,8 @@ def submit():
             db_path=db_path
         )
 
+        longitudinal_data = get_patient_longitudinal_series(patient_record["patient_id"], db_path=db_path)
+
         return render_template(
             "result.html",
             prediction_text=txt,
@@ -2092,7 +2175,8 @@ def submit():
             assessment_date=datetime.now().strftime("%B %d, %Y — %H:%M"),
             is_historical=False,
             stored_leipzig_score=leipzig_breakdown.get("total_score", 0),
-            model_version=model_ver
+            model_version=model_ver,
+            longitudinal_data=longitudinal_data
         )
     except (ValueError, TypeError) as ve:
         logger.warning("Validation error in /submit: %s", ve)
@@ -2107,7 +2191,7 @@ def submit():
 # ==============================================================================
 
 @app.route("/rag/monitor", methods=["GET"])
-@roles_required("admin", "clinician")
+@roles_required("admin", "clinician", "technician")
 def rag_monitor():
     """Renders the real-time Clinical RAG Observability & Document Governance Dashboard."""
     db_path = app.config.get("DB_PATH")
@@ -2149,7 +2233,7 @@ def rag_monitor():
 
 
 @app.route("/api/rag/chunks", methods=["GET"])
-@roles_required("admin", "clinician")
+@roles_required("technician")
 def api_rag_chunks():
     """
     Read-only inspection endpoint for the active in-memory corpus passages.
@@ -2198,7 +2282,7 @@ def api_rag_chunks():
 
 
 @app.route("/api/rag/chunk_stats", methods=["GET"])
-@roles_required("admin", "clinician")
+@roles_required("technician")
 def api_rag_chunk_stats():
     """Lightweight endpoint returning global corpus metrics for initial card hydration."""
     corpus_data = rag_assistant.get_chunk_corpus(offset=0, limit=1)
@@ -2210,7 +2294,7 @@ def api_rag_chunk_stats():
 
 
 @app.route("/api/rag/simulate_chunking", methods=["POST"])
-@roles_required("admin", "clinician")
+@roles_required("technician")
 def api_rag_simulate_chunking():
     """
     Interactive simulation sandbox for testing document chunking division,
@@ -2284,7 +2368,7 @@ def api_rag_simulate_chunking():
 
 
 @app.route("/api/rag/test_retrieval", methods=["POST"])
-@roles_required("admin", "clinician")
+@roles_required("technician")
 def api_test_retrieval():
     """Diagnostic endpoint to inspect live retrieval scoring and diversification."""
     req_data = request.get_json(silent=True) or {}
@@ -2418,6 +2502,14 @@ def api_rag_approve_document(doc_id):
         return jsonify({"success": False, "error": "Document submission not found."}), 404
 
     filename = doc["filename"]
+    if doc.get("review_status") == "approved":
+        return jsonify({
+            "success": True,
+            "already_approved": True,
+            "message": f"Document '{filename}' is already approved and indexed.",
+            "passages_count": doc.get("passages_count", 0)
+        }), 200
+
     src_path = doc["file_path"]
     dest_path = os.path.join("medical_docs", filename)
 
@@ -2441,6 +2533,7 @@ def api_rag_approve_document(doc_id):
         reviewed_by_name=username,
         review_notes=review_notes,
         passages_count=passages_count,
+        file_path=dest_path,
         db_path=db_path
     )
 
@@ -2504,7 +2597,7 @@ def api_rag_reject_document(doc_id):
 
 
 @app.route("/api/rag/document/<int:doc_id>/preview", methods=["GET"])
-@roles_required("admin", "clinician")
+@roles_required("admin", "clinician", "technician")
 def api_rag_document_preview(doc_id):
     """
     Returns structured page text, word counts, and metadata for document pre-approval inspection.
@@ -2577,7 +2670,7 @@ def api_rag_document_preview(doc_id):
 
 
 @app.route("/api/rag/document/<int:doc_id>/file", methods=["GET"])
-@roles_required("admin", "clinician")
+@roles_required("admin", "clinician", "technician")
 def api_rag_document_file(doc_id):
     """Serves the raw PDF/DOCX file inline for browser preview."""
     db_path = app.config.get("DB_PATH")
@@ -2724,14 +2817,27 @@ def api_chat():
             title = (user_msg[:40] + "...") if len(user_msg) > 40 else user_msg
             create_or_get_chat_session(session_id, user_id, username, title=title or "Clinical Consultation", db_path=db_path)
         else:
+            existing_sess = get_chat_session_by_id(session_id, db_path=db_path)
+            if existing_sess and existing_sess.get("user_id") != user_id and session.get("role") != "admin":
+                return jsonify({"response": "Unauthorized session access."}), 403
             create_or_get_chat_session(session_id, user_id, username, title="Clinical Consultation", db_path=db_path)
 
-        # Build turn context from DB if not provided by client
-        if client_history is not None:
-            chat_history = client_history
-        else:
-            db_msgs = get_chat_session_messages(session_id, db_path=db_path)
+        # Always prefer authoritative server-side SQLite session history.
+        db_msgs = get_chat_session_messages(session_id, db_path=db_path)
+        if db_msgs:
             chat_history = [{"role": m["role"], "content": m["content"]} for m in db_msgs[-6:]]
+        elif isinstance(client_history, list):
+            # Stateless fallback (new session with no DB turns yet): strip any
+            # client-forged assistant/system turns and cap/sanitize user-only turns.
+            chat_history = []
+            for item in client_history[-6:]:
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = str(item.get("content") or "").replace("\n", " ").strip()[:500]
+                    if content:
+                        chat_history.append({"role": "user", "content": content})
+            chat_history = chat_history[-4:]
+        else:
+            chat_history = []
 
         # Record user message turn
         add_chat_message(session_id, "user", user_msg, db_path=db_path)
@@ -2799,6 +2905,69 @@ def api_chat():
     except Exception as e:
         logger.exception("Chat API error: %s", e)
         return jsonify({"response": "An error occurred while processing your clinical query. Please try again or consult server logs."}), 500
+
+
+@app.route("/api/transcribe", methods=["POST"])
+@roles_required("admin", "clinician")
+def api_transcribe():
+    """
+    Server-side audio transcription fallback for browsers where Web Speech API
+    (webkitSpeechRecognition) fails with 'network' or is unsupported.
+    """
+    try:
+        audio_file = request.files.get("audio")
+        if not audio_file:
+            return jsonify({"success": False, "error": "No audio file provided."}), 400
+
+        audio_bytes = audio_file.read()
+        if not audio_bytes:
+            return jsonify({"success": False, "error": "Recorded audio is empty."}), 400
+        if len(audio_bytes) > 10 * 1024 * 1024:
+            return jsonify({"success": False, "error": "Audio recording exceeds 10 MB limit."}), 413
+
+        mime_type = (audio_file.mimetype or "audio/webm").split(";")[0].strip()
+        if not mime_type.startswith("audio/"):
+            mime_type = "audio/webm"
+
+        gemini_client = getattr(rag_assistant, "gemini_client", None)
+        if gemini_client:
+            try:
+                from google.genai import types
+                model_to_use = getattr(rag_assistant, "gemini_model", "gemini-flash-lite-latest")
+                response = gemini_client.models.generate_content(
+                    model=model_to_use,
+                    contents=[
+                        types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                        "Transcribe the spoken audio verbatim into plain text. Return ONLY the transcribed words with no commentary, quotes, or formatting. If the audio is silent or unintelligible, return an empty string.",
+                    ],
+                )
+                transcript = (response.text or "").strip() if response else ""
+                return jsonify({"success": True, "transcript": transcript, "engine": "gemini"})
+            except Exception as e:
+                logger.warning("Gemini audio transcription failed: %s", e)
+
+        openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        if openai_key:
+            try:
+                import io
+                from openai import OpenAI
+                client = OpenAI(api_key=openai_key)
+                ext = mime_type.split("/")[-1] if "/" in mime_type else "webm"
+                bio = io.BytesIO(audio_bytes)
+                bio.name = f"voice.{ext}"
+                result = client.audio.transcriptions.create(model="whisper-1", file=bio)
+                transcript = (getattr(result, "text", None) or "").strip()
+                return jsonify({"success": True, "transcript": transcript, "engine": "openai_whisper"})
+            except Exception as e:
+                logger.warning("OpenAI audio transcription failed: %s", e)
+
+        return jsonify({
+            "success": False,
+            "error": "Voice transcription requires an active internet connection for Gemini/OpenAI speech services. Please type your query."
+        }), 503
+    except Exception as e:
+        logger.exception("Audio transcribe API error: %s", e)
+        return jsonify({"success": False, "error": "Failed to process audio recording."}), 500
 
 
 @app.route("/uploads/<path:filename>")

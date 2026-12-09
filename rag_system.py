@@ -1625,7 +1625,8 @@ class MedicalRAGSystem:
         """
         Dynamically registers an approved clinical guideline document into the in-memory
         RAG index and persists the passages to chroma_db/passages.json.
-        Enables immediate live retrieval without restarting the server.
+        Idempotent per filename: replaces any prior passages from the same filename and
+        deduplicates new_passages to prevent duplicate accumulation across re-approvals.
         """
         if filename not in self.approved_docs:
             self.approved_docs.append(filename)
@@ -1633,14 +1634,31 @@ class MedicalRAGSystem:
         if not new_passages:
             return 0
 
-        # Add to in-memory passages
-        self.passages.extend(new_passages)
+        # Deduplicate new_passages while preserving order
+        unique_new = list(dict.fromkeys(new_passages))
 
-        # Parse and append to _parsed_passages for ranking
-        if not hasattr(self, "_parsed_passages") or not self._parsed_passages:
-            self._load_clinical_passages()
+        # Remove any pre-existing passages for this filename so re-registration is idempotent
+        target_prefix = f"[Source: {filename.strip().lower()} |"
+        filtered_passages = [
+            p for p in self.passages
+            if not p.split("\n", 1)[0].strip().lower().startswith(target_prefix)
+        ]
+        replaced_existing = len(filtered_passages) != len(self.passages)
+        self.passages = filtered_passages + unique_new
+
+        # Rebuild or append _parsed_passages and refresh BM25 index
+        if replaced_existing or not hasattr(self, "_parsed_passages") or not self._parsed_passages:
+            parsed = []
+            for p in self.passages:
+                header = ""
+                body = p
+                if p.startswith("[Source:") and "\n" in p:
+                    header, body = p.split("\n", 1)
+                norm_body = self._normalize_passage_text(body)
+                parsed.append((p, header, norm_body, norm_body.lower()))
+            self._parsed_passages = parsed
         else:
-            for p in new_passages:
+            for p in unique_new:
                 header = ""
                 body = p
                 if p.startswith("[Source:") and "\n" in p:
@@ -1648,17 +1666,24 @@ class MedicalRAGSystem:
                 norm_body = self._normalize_passage_text(body)
                 self._parsed_passages.append((p, header, norm_body, norm_body.lower()))
 
-        # Save updated passages to chroma_db/passages.json
+        self._build_bm25_index()
+
+        # Save updated passages to passages.json atomically
         json_path = os.path.join(PERSIST_DIR, "passages.json")
         try:
             os.makedirs(PERSIST_DIR, exist_ok=True)
-            with open(json_path, "w", encoding="utf-8") as f:
+            tmp_json = json_path + ".tmp"
+            with open(tmp_json, "w", encoding="utf-8") as f:
                 json.dump(self.passages, f, ensure_ascii=False, indent=2)
-            logger.info(f"Dynamically registered {len(new_passages)} passages for approved document '{filename}'. Total passages: {len(self.passages)}.")
+            os.replace(tmp_json, json_path)
+            logger.info(
+                f"Dynamically registered {len(unique_new)} passages for approved document '{filename}'. "
+                f"Total passages: {len(self.passages)}."
+            )
         except Exception as e:
             logger.error(f"Failed to persist updated passages to {json_path}: {e}")
 
-        # Incrementally compute and persist dense embeddings for new_passages to keep dense_embeddings.npy in sync
+        # Incrementally compute and persist dense embeddings (body-only) to keep dense_embeddings.npy in sync
         dense_path = os.path.join(PERSIST_DIR, "dense_embeddings.npy")
         embed_model = self._get_embedding_model()
         if embed_model is None:
@@ -1669,32 +1694,39 @@ class MedicalRAGSystem:
         else:
             try:
                 import numpy as np
-                new_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in new_passages]
+                new_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in unique_new]
                 new_embs = embed_model.encode(new_texts, normalize_embeddings=True)
                 new_embs = np.asarray(new_embs, dtype=np.float32)
 
                 if self._dense_embeddings is None and os.path.exists(dense_path):
                     self._dense_embeddings = np.load(dense_path)
 
-                if self._dense_embeddings is not None and len(self._dense_embeddings) + len(new_embs) == len(self.passages):
+                if (
+                    not replaced_existing
+                    and self._dense_embeddings is not None
+                    and len(self._dense_embeddings) + len(new_embs) == len(self.passages)
+                ):
                     self._dense_embeddings = np.vstack([self._dense_embeddings, new_embs]).astype(np.float32)
-                    np.save(dense_path, self._dense_embeddings)
-                    logger.info(f"Updated dense embeddings in {dense_path} to shape {self._dense_embeddings.shape}.")
                 else:
                     all_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in self.passages]
                     self._dense_embeddings = np.asarray(
-                        embed_model.encode(all_texts, normalize_embeddings=True),
+                        embed_model.encode(all_texts, normalize_embeddings=True, batch_size=64),
                         dtype=np.float32
                     )
-                    np.save(dense_path, self._dense_embeddings)
-                    logger.info(f"Rebuilt dense embeddings in {dense_path} to shape {self._dense_embeddings.shape}.")
+
+                tmp_dense = dense_path + ".tmp"
+                with open(tmp_dense, "wb") as f:
+                    np.save(f, self._dense_embeddings)
+                os.replace(tmp_dense, dense_path)
+                self._logged_emb_mismatch = False
+                logger.info(f"Updated dense embeddings in {dense_path} to shape {self._dense_embeddings.shape}.")
             except Exception as e:
                 logger.warning(
                     f"Failed to update dense embeddings for '{filename}': {e}. "
                     f"passages.json ({len(self.passages)}) and dense_embeddings.npy may be out of sync."
                 )
 
-        return len(new_passages)
+        return len(unique_new)
 
     def get_chunk_corpus(self, doc_filter=None, page_filter=None, search_query=None, offset=0, limit=20) -> dict:
         """
@@ -1869,6 +1901,14 @@ class MedicalRAGSystem:
                 import numpy as np
                 self._dense_embeddings = np.load(dense_path)
                 logger.info(f"Loaded {len(self._dense_embeddings)} precomputed dense embeddings.")
+                if len(self._dense_embeddings) != len(self.passages):
+                    logger.warning(
+                        f"Dense embedding shape mismatch: dense_embeddings.npy has {len(self._dense_embeddings)} rows "
+                        f"but passages.json has {len(self.passages)} passages. Dense semantic search will be disabled until rebuilt."
+                    )
+                    self._logged_emb_mismatch = True
+                else:
+                    self._logged_emb_mismatch = False
             except Exception as e:
                 logger.warning(f"Could not load dense embeddings: {e}")
 
@@ -2208,6 +2248,12 @@ class MedicalRAGSystem:
                     return results
                 except Exception as e:
                     logger.warning(f"Dense vector retrieval error: {e}")
+        elif self._dense_embeddings is not None and not getattr(self, "_logged_emb_mismatch", False):
+            logger.warning(
+                f"Dense semantic search skipped due to shape mismatch: "
+                f"dense_embeddings ({len(self._dense_embeddings)}) != passages ({len(self.passages)})."
+            )
+            self._logged_emb_mismatch = True
         return []
 
     def _bm25_search(self, query: str, k: int = DEFAULT_BM25_TOP_K) -> list:

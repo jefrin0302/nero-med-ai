@@ -1359,25 +1359,28 @@ def update_rag_document_status(
     reviewed_by_name: Optional[str] = None,
     review_notes: Optional[str] = None,
     passages_count: Optional[int] = None,
+    file_path: Optional[str] = None,
     db_path: Optional[str] = None
 ) -> bool:
     """Updates review_status ('approved' or 'rejected') with Chief Doctor review metadata."""
     with open_db(db_path) as conn:
         cursor = conn.cursor()
+        updates = [
+            "review_status = ?",
+            "reviewed_by_id = ?",
+            "reviewed_by_name = ?",
+            "review_notes = ?",
+            "reviewed_at = CURRENT_TIMESTAMP",
+        ]
+        params: List[Any] = [status, reviewed_by_id, reviewed_by_name, review_notes]
         if passages_count is not None:
-            cursor.execute("""
-                UPDATE rag_documents
-                SET review_status = ?, reviewed_by_id = ?, reviewed_by_name = ?,
-                    review_notes = ?, passages_count = ?, reviewed_at = CURRENT_TIMESTAMP
-                WHERE doc_id = ?;
-            """, (status, reviewed_by_id, reviewed_by_name, review_notes, passages_count, doc_id))
-        else:
-            cursor.execute("""
-                UPDATE rag_documents
-                SET review_status = ?, reviewed_by_id = ?, reviewed_by_name = ?,
-                    review_notes = ?, reviewed_at = CURRENT_TIMESTAMP
-                WHERE doc_id = ?;
-            """, (status, reviewed_by_id, reviewed_by_name, review_notes, doc_id))
+            updates.append("passages_count = ?")
+            params.append(passages_count)
+        if file_path is not None:
+            updates.append("file_path = ?")
+            params.append(file_path)
+        params.append(doc_id)
+        cursor.execute(f"UPDATE rag_documents SET {', '.join(updates)} WHERE doc_id = ?;", params)
         conn.commit()
         return cursor.rowcount > 0
 

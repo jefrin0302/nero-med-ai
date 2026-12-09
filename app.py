@@ -2502,6 +2502,14 @@ def api_rag_approve_document(doc_id):
         return jsonify({"success": False, "error": "Document submission not found."}), 404
 
     filename = doc["filename"]
+    if doc.get("review_status") == "approved":
+        return jsonify({
+            "success": True,
+            "already_approved": True,
+            "message": f"Document '{filename}' is already approved and indexed.",
+            "passages_count": doc.get("passages_count", 0)
+        }), 200
+
     src_path = doc["file_path"]
     dest_path = os.path.join("medical_docs", filename)
 
@@ -2525,6 +2533,7 @@ def api_rag_approve_document(doc_id):
         reviewed_by_name=username,
         review_notes=review_notes,
         passages_count=passages_count,
+        file_path=dest_path,
         db_path=db_path
     )
 

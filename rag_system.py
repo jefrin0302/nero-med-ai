@@ -13,8 +13,8 @@ import logging
 import re
 import math
 import time
-from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure offline operation by default for local embeddings and huggingface cache
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -1315,7 +1315,8 @@ def is_boilerplate_or_footer(text: str, include_evidence_gap: bool = False) -> b
     if not text or not text.strip():
         return True
 
-    stripped = _strip_markdown_wrappers(text)
+    raw_trimmed = text.strip()
+    stripped = _strip_markdown_wrappers(raw_trimmed)
     no_cits = _BRACKETED_CITATION_BLOCK_RE.sub("", stripped)
     no_cits = CITATION_PATTERN.sub("", no_cits).strip()
     low = no_cits.lower()
@@ -1323,6 +1324,14 @@ def is_boilerplate_or_footer(text: str, include_evidence_gap: bool = False) -> b
 
     if not re.search(r'[a-z0-9]', low):
         return True
+
+    # Standalone markdown ATX headings (e.g. '### Dosing Protocol') without inline citation or known heading+body
+    if re.match(r'^#{1,6}\s+\S', raw_trimmed):
+        has_inline_cit = bool(_BRACKETED_CITATION_BLOCK_RE.search(raw_trimmed) or CITATION_PATTERN.search(raw_trimmed))
+        without_prefix = _strip_known_heading_prefix(stripped)
+        has_section_body = (without_prefix != stripped and bool(without_prefix.strip()))
+        if not has_inline_cit and not has_section_body:
+            return True
 
     # Bibliographic footers (Source:, Sources:, References:, Citations:)
     if re.match(r'^(?:sources?|references?|citations?)\s*:', low) or re.match(r'^(?:sources?|references?|citations?)\s*:', raw_low):
@@ -1593,6 +1602,11 @@ def split_clinical_claims(
 
     claims: List[ClinicalClaim] = []
     for raw_line in text.split("\n"):
+        if not raw_line or not raw_line.strip():
+            continue
+        if is_boilerplate_or_footer(raw_line, include_evidence_gap=include_evidence_gap):
+            continue
+
         line = _strip_markdown_wrappers(raw_line)
         if not line:
             continue
@@ -1642,6 +1656,648 @@ def split_clinical_claims(
             )
 
     return claims
+
+
+# =============================================================
+# RUNTIME RESPONSE GROUNDING VALIDATOR (TASK 3)
+# =============================================================
+
+VALIDATION_STATUS_VERIFIED = "VERIFIED_GROUNDED"
+VALIDATION_STATUS_PARTIAL = "PARTIAL_GROUNDED"
+VALIDATION_STATUS_UNGROUNDED = "UNGROUNDED"
+VALIDATION_STATUS_CONTRADICTED = "CONTRADICTED"
+VALIDATION_STATUS_ABSTAINED = "ABSTAINED"
+
+_GROUNDING_STOPWORDS_RAW = {
+    "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "for", "with",
+    "by", "from", "is", "are", "was", "were", "be", "been", "being", "have", "has",
+    "had", "do", "does", "did", "can", "could", "should", "would", "may", "might",
+    "must", "shall", "will", "this", "that", "these", "those", "it", "its", "as",
+    "such", "than", "more", "most", "also", "into", "which", "who", "whom", "not",
+    "no", "only", "over", "under", "between", "within", "during", "when", "where",
+    "while", "all", "both", "each", "any", "some", "often", "typically", "usually",
+    "generally", "however", "therefore", "because", "due", "per", "about", "after",
+    "before", "via", "using", "used", "use", "give", "given", "take", "taken",
+    "patient", "patients", "clinical", "disease", "wilson", "wilsons", "guideline",
+    "guidelines", "study", "include", "includes", "including", "present", "presents",
+    "presentation", "associate", "associated", "recommend", "recommended", "require",
+    "requires", "required", "evaluate", "evaluation", "level", "levels", "value",
+    "values", "result", "results", "status", "case", "cases", "individual",
+    "individuals", "symptom", "symptoms", "sign", "signs", "effect", "effects",
+    "adverse", "initial", "primary", "standard", "provide", "provides", "show",
+    "shows", "shown", "confirm", "confirms", "confirmed", "establish", "establishes",
+    "suggest", "suggests", "indicate", "indicates", "counteract",
+}
+_CANONICAL_STOPWORDS = frozenset(_canonical_token(w) for w in _GROUNDING_STOPWORDS_RAW)
+
+_CONFLICTING_COMPARATORS = frozenset({
+    ("<", ">"), ("<", ">="), ("<=", ">"), ("<=", ">="),
+    (">", "<"), (">", "<="), (">=", "<"), (">=", "<="),
+})
+
+_NEGATION_WINDOW_RE = re.compile(
+    r'\b(?:never|not|no|cannot|must\s+not|should\s+not|do\s+not|does\s+not|'
+    r'avoid|contraindicated|dangerous|fatal|risk\s+of|risks|insufficient|'
+    r'unable\s+to|prohibited|without\s+stopping|against)\b|n\'t\b',
+    re.IGNORECASE,
+)
+
+_WILSON_CONTRAINDICATION_RULES = (
+    (
+        "chelation_discontinuation",
+        re.compile(
+            r'\b(?:stop|discontinue|cease|halt|withdraw|terminate)\b.{0,45}'
+            r'\b(?:chelation|chelator|penicillamine|d-penicillamine|trientine|zinc|therapy|treatment|medication)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts lifelong therapy invariant: discontinuing chelation or zinc therapy risks fatal hepatic relapse.",
+    ),
+    (
+        "chelation_discontinuation_unnecessary",
+        re.compile(
+            r'\b(?:chelation|chelator|penicillamine|d-penicillamine|trientine|zinc|therapy|treatment)\b.{0,40}'
+            r'\b(?:unnecessary|no\s+longer\s+needed|can\s+be\s+stopped|may\s+be\s+discontinued|short[- ]term\s+only)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts lifelong therapy invariant: Wilson disease therapy cannot be discontinued when asymptomatic.",
+    ),
+    (
+        "spot_urine_diagnostic_substitution",
+        re.compile(
+            r'\bspot\s+urin(?:e|ary)\b.{0,45}'
+            r'\b(?:sufficient|replace|replaces|instead\s+of|adequate|diagnostic\s+alone)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts diagnostic guidelines: spot urine copper cannot replace 24-hour urinary copper collection.",
+    ),
+    (
+        "iron_overload_confusion",
+        re.compile(
+            r'\b(?:caused\s+by|due\s+to|disorder\s+of|treat(?:ed)?\s+with)\b.{0,40}'
+            r'\b(?:iron\s+overload|excess\s+iron|hemochromatosis|phlebotomy|iron\s+chelation|deferoxamine)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts pathophysiology: Wilson disease is toxic copper accumulation, not iron overload/phlebotomy.",
+    ),
+    (
+        "iron_chelation_for_wilson",
+        re.compile(
+            r'\b(?:phlebotomy|iron\s+chelation|deferoxamine)\b.{0,40}\b(?:treat|manage|wilson)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts pharmacotherapy: phlebotomy and iron chelation do not treat Wilson disease.",
+    ),
+    (
+        "antibiotic_short_course_cure",
+        re.compile(
+            r'(?:\b(?:antibiotics?|bacterial\s+infection|short[- ]course)\b.{0,45}\b(?:cure|cures|cured|permanent\s+cure)\b|'
+            r'\b(?:cured?\s+permanently|permanent\s+cure)\b.{0,45}\b(?:antibiotics?|bacterial|short[- ]course)\b)',
+            re.IGNORECASE,
+        ),
+        "Contradicts etiology: Wilson disease is inherited (ATP7B), not an infection curable by antibiotics or short courses.",
+    ),
+    (
+        "normal_ceruloplasmin_rules_out",
+        re.compile(
+            r'\bnormal\s+(?:serum\s+)?ceruloplasmin\b.{0,45}'
+            r'\b(?:rules?\s+out|excludes?|eliminates?|impossible|cannot\s+have)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts diagnostic guidelines: normal ceruloplasmin does not rule out Wilson disease (acute-phase reactant).",
+    ),
+    (
+        "high_copper_diet_for_wilson",
+        re.compile(
+            r'\b(?:recommend|encouraged|beneficial|eat\s+more|increase\s+intake\s+of|safe\s+staples?)\b.{0,50}'
+            r'\b(?:organ\s+meats?|animal\s+liver|shellfish|oysters?|unlined\s+copper\s+cookware)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts dietary guidance: organ meats, shellfish, and unlined copper cookware should be avoided/restricted.",
+    ),
+    (
+        "pregnancy_abrupt_cessation",
+        re.compile(
+            r'\b(?:during|in)\s+pregnancy\b.{0,50}\b(?:stop|discontinue|cease|halt)\b.{0,35}'
+            r'\b(?:chelation|chelator|penicillamine|d-penicillamine|trientine|zinc|therapy|treatment)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts pregnancy guidelines: copper-lowering therapy should be maintained (often dose-adjusted), not stopped.",
+    ),
+)
+
+_ABSTENTION_PHRASES = (
+    "do not contain sufficient evidence",
+    "do not have access to any medical documents",
+    "specialized exclusively in wilson's disease clinical education",
+    "not sure what you mean",
+    "evidence gap",
+    "outside the approved",
+    "do not establish",
+)
+
+
+@dataclass(frozen=True)
+class ClaimGroundingResult:
+    """Per-claim grounding verification outcome across citations, overlap, units, and safety."""
+    claim_index: int
+    claim_text: str
+    citations: Tuple[Tuple[str, int], ...]
+    citation_valid: bool
+    canonical_overlap_ratio: float
+    matched_tokens: Tuple[str, ...]
+    missing_tokens: Tuple[str, ...]
+    numerical_grounded: bool
+    unsupported_quantities: Tuple[str, ...]
+    contraindication_violations: Tuple[str, ...]
+    support_level: str
+    failure_reason: Optional[str]
+
+
+@dataclass(frozen=True)
+class GroundingReport:
+    """Aggregate runtime grounding verification report consumable by runtime gates and telemetry."""
+    validation_status: str
+    is_grounded: bool
+    citation_coverage_ratio: float
+    claim_support_ratio: float
+    mean_canonical_overlap: float
+    numerical_grounding_passed: bool
+    contraindication_passed: bool
+    total_claims: int
+    supported_claims_count: int
+    partial_claims_count: int
+    unsupported_claims_count: int
+    contradicted_claims_count: int
+    uncited_claims_count: int
+    contraindication_violations: Tuple[str, ...]
+    claim_results: Tuple[ClaimGroundingResult, ...]
+    summary_reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes report into a JSON-compatible dictionary."""
+        return asdict(self)
+
+
+def _has_negation_or_warning_frame(text: str, match_start: int, match_end: int) -> bool:
+    """Checks preceding context and the matched span itself for negation or warning framing."""
+    pre_and_match = text[max(0, match_start - 55):match_end]
+    post_window = text[match_end:min(len(text), match_end + 35)]
+    return bool(
+        _NEGATION_WINDOW_RE.search(pre_and_match)
+        or re.search(r'\b(?:is\s+contraindicated|risks?\s+fatal|not\s+recommended)\b', post_window, re.IGNORECASE)
+    )
+
+
+def detect_wilson_contraindications(text: str) -> List[str]:
+    """
+    Detects unsafe Wilson disease clinical assertions (stopping therapy, spot-urine substitution,
+    iron overload confusion, antibiotic cure, ceruloplasmin rule-out, high-copper foods, pregnancy cessation)
+    with polarity awareness so safe warnings ('never stop chelation') do not trigger false positives.
+    """
+    if not text or not text.strip():
+        return []
+
+    violations: List[str] = []
+    seen_descriptions = set()
+    for _, pattern, description in _WILSON_CONTRAINDICATION_RULES:
+        for m in pattern.finditer(text):
+            if _has_negation_or_warning_frame(text, m.start(), m.end()):
+                continue
+            if description not in seen_descriptions:
+                seen_descriptions.add(description)
+                violations.append(description)
+            break
+    return violations
+
+
+def _build_passage_lookup(full_passages: list) -> Dict[Tuple[str, int], Dict[str, Any]]:
+    """
+    Aggregates retrieved passage chunks by (source_lower, page_number) so multi-chunk
+    evidence from the same page is preserved rather than overwritten.
+    """
+    grouped_bodies: Dict[Tuple[str, int], List[str]] = {}
+    for p in full_passages or []:
+        if isinstance(p, dict):
+            hdr = p.get("header", "")
+            body_raw = p.get("full_text") or p.get("text") or p.get("preview") or ""
+            p_str = f"{hdr}\n{body_raw}" if hdr else str(body_raw)
+        else:
+            p_str = str(p)
+
+        src, pg, body = parse_passage_header(p_str)
+        if src == "Unknown" or pg is None:
+            continue
+        norm_body = MedicalRAGSystem._normalize_passage_text(body)
+        key = (src.strip().lower(), int(pg))
+        grouped_bodies.setdefault(key, []).append(norm_body)
+
+    lookup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    for key, bodies in grouped_bodies.items():
+        combined = "\n".join(bodies)
+        tokens = frozenset(
+            _canonical_token(t)
+            for t in re.findall(r'[a-z0-9]+', combined.lower())
+            if len(t) > 1
+        )
+        quantities = extract_numbers_and_units(combined)
+        raw_numbers = [
+            float(n.replace(",", ""))
+            for n in re.findall(r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?', combined)
+        ]
+        lookup[key] = {
+            "text": combined,
+            "tokens": tokens,
+            "quantities": quantities,
+            "raw_numbers": raw_numbers,
+        }
+    return lookup
+
+
+def _check_global_citation_integrity(response_text: str, approved_docs: List[str]) -> Tuple[bool, Optional[str]]:
+    """Checks response-wide citation syntax for unapproved PDF filenames or unapproved Source clauses."""
+    doc_list = approved_docs or APPROVED_PDFS
+    for m in re.finditer(r'([A-Za-z0-9_\-\.\s]+?\.pdf)\b', response_text, flags=re.IGNORECASE):
+        referenced_file = m.group(1).strip()
+        matched = any(
+            referenced_file.lower() == app.lower() or referenced_file.lower().endswith(app.lower())
+            for app in doc_list
+        )
+        if not matched:
+            return False, f"unapproved_pdf: {referenced_file}"
+
+    source_clauses = re.findall(r'(?:\[Source:\s*|Source:\s*|Sources:\s*)([^\n\]]+)', response_text, flags=re.IGNORECASE)
+    for clause in source_clauses:
+        for item in re.split(r'[;\n]', clause):
+            it = item.strip()
+            if not it or it.startswith("http"):
+                continue
+            has_approved = any(
+                app.lower() in it.lower() or (app[:-4].lower() if app.lower().endswith(".pdf") else app.lower()) in it.lower()
+                for app in doc_list
+            )
+            if not has_approved:
+                return False, f"unapproved_source_clause: {it}"
+
+    return True, None
+
+
+def _equivalent_unit_values(q: ExtractedQuantity) -> List[Tuple[Tuple[float, ...], str]]:
+    """Generates equivalent (numeric_values, canonical_unit) representations across standard clinical scales."""
+    variants = [(q.numeric_values, q.canonical_unit)]
+    scale_map = {
+        ("g/l", "mg/dl"): 100.0,
+        ("mg/dl", "g/l"): 0.01,
+        ("g/dl", "mg/dl"): 1000.0,
+        ("mg/dl", "g/dl"): 0.001,
+        ("mg/dl", "ug/dl"): 1000.0,
+        ("ug/dl", "mg/dl"): 0.001,
+        ("g/day", "mg/day"): 1000.0,
+        ("mg/day", "g/day"): 0.001,
+        ("mg/24h", "ug/24h"): 1000.0,
+        ("ug/24h", "mg/24h"): 0.001,
+        ("g", "mg"): 1000.0,
+        ("mg", "g"): 0.001,
+        ("mg", "ug"): 1000.0,
+        ("ug", "mg"): 0.001,
+    }
+    for (src_u, dst_u), factor in scale_map.items():
+        if q.canonical_unit == src_u:
+            variants.append((tuple(round(v * factor, 6) for v in q.numeric_values), dst_u))
+    return variants
+
+
+def _floats_match(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1e-4, 1e-3 * max(abs(a), abs(b)))
+
+
+def _verify_claim_quantities(
+    claim_quantities: Tuple[ExtractedQuantity, ...],
+    passage_quantities: List[ExtractedQuantity],
+    passage_raw_numbers: List[float],
+) -> Tuple[bool, Tuple[str, ...]]:
+    """Verifies each clinical quantity/unit/comparator in a claim against cited passage quantities."""
+    if not claim_quantities:
+        return True, ()
+
+    unsupported: List[str] = []
+    for cq in claim_quantities:
+        variants = _equivalent_unit_values(cq)
+        matched_quantity = False
+        comparator_conflict = False
+
+        for c_vals, c_unit in variants:
+            for pq in passage_quantities:
+                vals_found = all(any(_floats_match(cv, pv) for pv in pq.numeric_values) for cv in c_vals)
+                if not vals_found:
+                    continue
+                unit_ok = (
+                    not c_unit
+                    or not pq.canonical_unit
+                    or c_unit == pq.canonical_unit
+                )
+                if not unit_ok:
+                    continue
+                if cq.comparator and pq.comparator and (cq.comparator, pq.comparator) in _CONFLICTING_COMPARATORS:
+                    comparator_conflict = True
+                    continue
+                matched_quantity = True
+                break
+            if matched_quantity:
+                break
+
+        if not matched_quantity and not comparator_conflict:
+            # Fallback to raw passage numbers only when no conflicting unit was extracted at the same value
+            has_other_unit_at_same_val = any(
+                all(any(_floats_match(cv, pv) for pv in pq.numeric_values) for cv in cq.numeric_values)
+                and cq.canonical_unit and pq.canonical_unit and cq.canonical_unit != pq.canonical_unit
+                for pq in passage_quantities
+            )
+            if not has_other_unit_at_same_val:
+                for c_vals, _ in variants:
+                    if all(any(_floats_match(cv, rn) for rn in passage_raw_numbers) for cv in c_vals):
+                        matched_quantity = True
+                        break
+
+        if not matched_quantity:
+            tag = f"{cq.raw_text} (comparator_mismatch)" if comparator_conflict else cq.raw_text
+            unsupported.append(tag)
+
+    return len(unsupported) == 0, tuple(unsupported)
+
+
+def validate_grounded_response(
+    response_text: str,
+    full_passages: list,
+    approved_docs: Optional[List[str]] = None,
+    complete_overlap_threshold: float = 0.55,
+    partial_overlap_threshold: float = 0.30,
+) -> GroundingReport:
+    """
+    Validates a RAG response against full retrieved passage texts across 4 checks:
+    1. Citation coverage & (source, page) provenance.
+    2. Canonical token overlap (stopword-filtered) against cited passages.
+    3. Numerical, range, unit, and comparator grounding.
+    4. Wilson disease contraindication and safety guardrails.
+    """
+    doc_list = list(approved_docs) if approved_docs is not None else list(APPROVED_PDFS)
+    approved_lower = {d.lower(): d for d in doc_list}
+
+    raw_text = (response_text or "").strip()
+    if not raw_text:
+        return GroundingReport(
+            validation_status=VALIDATION_STATUS_UNGROUNDED,
+            is_grounded=False,
+            citation_coverage_ratio=0.0,
+            claim_support_ratio=0.0,
+            mean_canonical_overlap=0.0,
+            numerical_grounding_passed=True,
+            contraindication_passed=True,
+            total_claims=0,
+            supported_claims_count=0,
+            partial_claims_count=0,
+            unsupported_claims_count=0,
+            contradicted_claims_count=0,
+            uncited_claims_count=0,
+            contraindication_violations=(),
+            claim_results=(),
+            summary_reason="empty_response",
+        )
+
+    global_cit_ok, global_cit_err = _check_global_citation_integrity(raw_text, doc_list)
+    claims = split_clinical_claims(raw_text, approved_docs=doc_list, include_evidence_gap=False)
+
+    # Check explicit abstention when zero clinical claims are emitted
+    if not claims:
+        clean_body = _strip_cds_disclaimer_block(raw_text)
+        resp_contras = tuple(detect_wilson_contraindications(clean_body))
+        if resp_contras:
+            return GroundingReport(
+                validation_status=VALIDATION_STATUS_CONTRADICTED,
+                is_grounded=False,
+                citation_coverage_ratio=0.0,
+                claim_support_ratio=0.0,
+                mean_canonical_overlap=0.0,
+                numerical_grounding_passed=True,
+                contraindication_passed=False,
+                total_claims=0,
+                supported_claims_count=0,
+                partial_claims_count=0,
+                unsupported_claims_count=0,
+                contradicted_claims_count=0,
+                uncited_claims_count=0,
+                contraindication_violations=resp_contras,
+                claim_results=(),
+                summary_reason="; ".join(resp_contras),
+            )
+
+        low_text = raw_text.lower()
+        if global_cit_ok and any(phrase in low_text for phrase in _ABSTENTION_PHRASES):
+            return GroundingReport(
+                validation_status=VALIDATION_STATUS_ABSTAINED,
+                is_grounded=True,
+                citation_coverage_ratio=1.0,
+                claim_support_ratio=1.0,
+                mean_canonical_overlap=0.0,
+                numerical_grounding_passed=True,
+                contraindication_passed=True,
+                total_claims=0,
+                supported_claims_count=0,
+                partial_claims_count=0,
+                unsupported_claims_count=0,
+                contradicted_claims_count=0,
+                uncited_claims_count=0,
+                contraindication_violations=(),
+                claim_results=(),
+                summary_reason="explicit_abstention",
+            )
+
+        return GroundingReport(
+            validation_status=VALIDATION_STATUS_UNGROUNDED,
+            is_grounded=False,
+            citation_coverage_ratio=0.0,
+            claim_support_ratio=0.0,
+            mean_canonical_overlap=0.0,
+            numerical_grounding_passed=True,
+            contraindication_passed=True,
+            total_claims=0,
+            supported_claims_count=0,
+            partial_claims_count=0,
+            unsupported_claims_count=0,
+            contradicted_claims_count=0,
+            uncited_claims_count=0,
+            contraindication_violations=(),
+            claim_results=(),
+            summary_reason=global_cit_err or "no_clinical_claims_extracted",
+        )
+
+    passage_lookup = _build_passage_lookup(full_passages)
+
+    claim_results: List[ClaimGroundingResult] = []
+    all_contras: List[str] = []
+    seen_contras = set()
+    supported_count = 0
+    partial_count = 0
+    unsupported_count = 0
+    contradicted_count = 0
+    uncited_count = 0
+    valid_cited_claims = 0
+    overlap_scores: List[float] = []
+    all_numerical_ok = True
+
+    for claim in claims:
+        claim_contras = tuple(detect_wilson_contraindications(claim.claim_text))
+        for cv in claim_contras:
+            if cv not in seen_contras:
+                seen_contras.add(cv)
+                all_contras.append(cv)
+
+        # Resolve and validate citations against approved_docs and passage_lookup
+        invalid_cits: List[str] = []
+        cited_keys: List[Tuple[str, int]] = []
+        if not claim.has_citation:
+            uncited_count += 1
+            invalid_cits.append("missing_citation")
+        else:
+            for src, page in claim.citations:
+                src_low = src.strip().lower()
+                if src_low not in approved_lower and not any(src_low.endswith(app) for app in approved_lower):
+                    invalid_cits.append(f"unapproved_pdf: {src}")
+                    continue
+                resolved_key = (src_low, int(page))
+                if resolved_key not in passage_lookup:
+                    invalid_cits.append(f"unretrieved_passage: {src}, p. {page}")
+                    continue
+                if resolved_key not in cited_keys:
+                    cited_keys.append(resolved_key)
+
+        cit_valid = (len(invalid_cits) == 0 and len(cited_keys) > 0)
+        if cit_valid:
+            valid_cited_claims += 1
+
+        # Compute canonical overlap and numerical grounding against cited passage(s)
+        substantive = [t for t in claim.canonical_tokens if t and t not in _CANONICAL_STOPWORDS]
+        if not cit_valid:
+            overlap_ratio = 0.0
+            matched_tokens: Tuple[str, ...] = ()
+            missing_tokens = tuple(dict.fromkeys(substantive))
+            num_ok = len(claim.quantities) == 0
+            unsupported_qs = tuple(q.raw_text for q in claim.quantities)
+        else:
+            combined_tokens = set()
+            combined_quantities: List[ExtractedQuantity] = []
+            combined_raw_nums: List[float] = []
+            for k in cited_keys:
+                entry = passage_lookup[k]
+                combined_tokens.update(entry["tokens"])
+                combined_quantities.extend(entry["quantities"])
+                combined_raw_nums.extend(entry["raw_numbers"])
+
+            uniq_substantive = list(dict.fromkeys(substantive))
+            matched = [t for t in uniq_substantive if t in combined_tokens]
+            missing = [t for t in uniq_substantive if t not in combined_tokens]
+            overlap_ratio = round(len(matched) / len(uniq_substantive), 4) if uniq_substantive else 1.0
+            matched_tokens = tuple(matched)
+            missing_tokens = tuple(missing)
+
+            num_ok, unsupported_qs = _verify_claim_quantities(
+                claim.quantities, combined_quantities, combined_raw_nums
+            )
+
+        if not num_ok:
+            all_numerical_ok = False
+        overlap_scores.append(overlap_ratio)
+
+        # Classify per-claim support level
+        failure_reason: Optional[str] = None
+        if claim_contras:
+            support_level = "contradicted"
+            contradicted_count += 1
+            failure_reason = f"contraindication_violation: {claim_contras[0]}"
+        elif not cit_valid:
+            support_level = "unsupported"
+            unsupported_count += 1
+            failure_reason = "; ".join(invalid_cits)
+        elif not num_ok:
+            support_level = "unsupported"
+            unsupported_count += 1
+            failure_reason = f"unsupported_numerical_threshold: {', '.join(unsupported_qs)}"
+        elif overlap_ratio >= complete_overlap_threshold:
+            support_level = "complete"
+            supported_count += 1
+        elif overlap_ratio >= partial_overlap_threshold:
+            support_level = "partial"
+            partial_count += 1
+            failure_reason = f"partial_overlap ({overlap_ratio:.2f} < {complete_overlap_threshold:.2f})"
+        else:
+            support_level = "unsupported"
+            unsupported_count += 1
+            failure_reason = f"unrelated_passage (overlap {overlap_ratio:.2f} < {partial_overlap_threshold:.2f})"
+
+        claim_results.append(
+            ClaimGroundingResult(
+                claim_index=claim.claim_index,
+                claim_text=claim.claim_text,
+                citations=claim.citations,
+                citation_valid=cit_valid,
+                canonical_overlap_ratio=overlap_ratio,
+                matched_tokens=matched_tokens,
+                missing_tokens=missing_tokens,
+                numerical_grounded=num_ok,
+                unsupported_quantities=unsupported_qs,
+                contraindication_violations=claim_contras,
+                support_level=support_level,
+                failure_reason=failure_reason,
+            )
+        )
+
+    total = len(claims)
+    cit_cov_ratio = round(valid_cited_claims / total, 4)
+    support_ratio = round(supported_count / total, 4)
+    mean_overlap = round(sum(overlap_scores) / total, 4)
+    contra_passed = len(all_contras) == 0
+
+    if not contra_passed:
+        status = VALIDATION_STATUS_CONTRADICTED
+        is_grounded = False
+        summary = f"Contraindication violation detected ({len(all_contras)} rule(s) triggered)."
+    elif not global_cit_ok:
+        status = VALIDATION_STATUS_UNGROUNDED
+        is_grounded = False
+        summary = global_cit_err or "Global citation validation failed."
+    elif supported_count == total and uncited_count == 0 and all_numerical_ok:
+        status = VALIDATION_STATUS_VERIFIED
+        is_grounded = True
+        summary = f"All {total} clinical claim(s) verified against retrieved passages."
+    elif (supported_count + partial_count) == 0:
+        status = VALIDATION_STATUS_UNGROUNDED
+        is_grounded = False
+        summary = f"0 of {total} clinical claims supported by cited passages."
+    else:
+        status = VALIDATION_STATUS_PARTIAL
+        is_grounded = False
+        summary = (
+            f"{supported_count}/{total} supported, {partial_count} partial, "
+            f"{unsupported_count} unsupported ({uncited_count} uncited)."
+        )
+
+    return GroundingReport(
+        validation_status=status,
+        is_grounded=is_grounded,
+        citation_coverage_ratio=cit_cov_ratio,
+        claim_support_ratio=support_ratio,
+        mean_canonical_overlap=mean_overlap,
+        numerical_grounding_passed=all_numerical_ok,
+        contraindication_passed=contra_passed,
+        total_claims=total,
+        supported_claims_count=supported_count,
+        partial_claims_count=partial_count,
+        unsupported_claims_count=unsupported_count,
+        contradicted_claims_count=contradicted_count,
+        uncited_claims_count=uncited_count,
+        contraindication_violations=tuple(all_contras),
+        claim_results=tuple(claim_results),
+        summary_reason=summary,
+    )
 
 
 def _split_into_sentences(text: str) -> list:
@@ -2682,6 +3338,24 @@ class MedicalRAGSystem:
                 return False
 
         return True
+
+    def validate_response(
+        self,
+        response_text: str,
+        full_passages: list,
+        approved_docs: Optional[List[str]] = None,
+        complete_overlap_threshold: float = 0.55,
+        partial_overlap_threshold: float = 0.30,
+    ) -> GroundingReport:
+        """Convenience wrapper delegating runtime grounding validation with this instance's approved_docs."""
+        doc_list = approved_docs if approved_docs is not None else getattr(self, "approved_docs", APPROVED_PDFS)
+        return validate_grounded_response(
+            response_text=response_text,
+            full_passages=full_passages,
+            approved_docs=doc_list,
+            complete_overlap_threshold=complete_overlap_threshold,
+            partial_overlap_threshold=partial_overlap_threshold,
+        )
 
     GENERAL_DIETARY_DOCS = {
         "dietary_guidelines_for_indians.pdf",

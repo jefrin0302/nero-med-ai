@@ -20,10 +20,13 @@ Features:
 """
 
 import os
+import sys
+import argparse
 import glob
 import json
 import re
 import hashlib
+import numpy as np
 import pypdf
 
 DOCS_DIR = "medical_docs"
@@ -33,7 +36,8 @@ APPROVED_PDFS = [
     "AASLD WD Guidelines.pdf",
     "EASL-ERN Clinical Practice Guidelines on Wilson's disease.pdf",
     "NIH Wilson Disease.pdf",
-    "clinical practice guidelines in WD.pdf"
+    "clinical practice guidelines in WD.pdf",
+    "Indian_Food_Tables.pdf",
 ]
 
 def clean_clinical_text(raw_text: str) -> str:
@@ -160,11 +164,23 @@ def build():
         print("Error: No passages extracted from approved PDFs.")
         return
 
-    # Persist clean passages.json
+    # Persist clean passages.json atomically
     json_path = os.path.join(PERSIST_DIR, "passages.json")
-    with open(json_path, "w", encoding="utf-8") as f:
+    tmp_json_path = json_path + ".tmp"
+    with open(tmp_json_path, "w", encoding="utf-8") as f:
         json.dump(passages, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_json_path, json_path)
     print(f"Successfully saved {len(passages)} unique passages to '{json_path}'.")
+
+    # Compute and persist L2-normalized dense embeddings (body-only) atomically
+    dense_path = os.path.join(PERSIST_DIR, "dense_embeddings.npy")
+    model_name = os.environ.get("RAG_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+    embs = compute_dense_embeddings(passages, model_name=model_name)
+    tmp_dense_path = dense_path + ".tmp"
+    with open(tmp_dense_path, "wb") as f:
+        np.save(f, embs)
+    os.replace(tmp_dense_path, dense_path)
+    print(f"Successfully saved dense embeddings of shape {embs.shape} ({embs.dtype}) to '{dense_path}'.")
 
     # Optional ChromaDB indexing if langchain_chroma / chromadb installed
     try:
@@ -178,7 +194,6 @@ def build():
         except ImportError:
             from langchain_community.embeddings import HuggingFaceEmbeddings
 
-        model_name = os.environ.get("RAG_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
         embeddings = HuggingFaceEmbeddings(model_name=model_name)
         from langchain_core.documents import Document
         docs = []
@@ -205,7 +220,66 @@ def build():
         )
         print(f"Successfully indexed {len(docs)} documents into ChromaDB at '{PERSIST_DIR}' using '{model_name}'.")
     except Exception as e:
-        print(f"ChromaDB embedding note (passages.json is primary): {e}")
+        print(f"ChromaDB embedding note (passages.json + dense_embeddings.npy are primary): {e}")
+
+
+def compute_dense_embeddings(passages: list, model_name: str = "sentence-transformers/all-MiniLM-L6-v2") -> np.ndarray:
+    """Computes L2-normalized float32 embeddings from passage bodies only (excluding source/page headers)."""
+    from sentence_transformers import SentenceTransformer
+
+    try:
+        model = SentenceTransformer(model_name, local_files_only=True)
+    except Exception:
+        model = SentenceTransformer(model_name)
+
+    bodies = [p.split("\n", 1)[1] if "\n" in p else p for p in passages]
+    embs = np.asarray(
+        model.encode(bodies, normalize_embeddings=True, batch_size=64, show_progress_bar=False),
+        dtype=np.float32,
+    )
+    if embs.ndim != 2 or embs.shape[0] != len(passages):
+        raise ValueError(f"Embedding shape mismatch: expected ({len(passages)}, D), got {embs.shape}")
+    if np.isnan(embs).any():
+        raise ValueError("Computed dense embeddings contain NaN values.")
+    return embs
+
+
+def verify_index(persist_dir: str = PERSIST_DIR) -> bool:
+    """Validates alignment, uniqueness, cleanliness, and shape invariants between passages.json and dense_embeddings.npy."""
+    json_path = os.path.join(persist_dir, "passages.json")
+    dense_path = os.path.join(persist_dir, "dense_embeddings.npy")
+    if not os.path.exists(json_path) or not os.path.exists(dense_path):
+        print(f"Verification failed: missing index file(s) in '{persist_dir}'.")
+        return False
+
+    with open(json_path, "r", encoding="utf-8") as f:
+        passages = json.load(f)
+    embs = np.load(dense_path)
+
+    dup_count = len(passages) - len(set(passages))
+    ctrl_count = sum(1 for p in passages if re.search(r'[\x00-\x08\x0b\x0e-\x1f\x7f]', p))
+    nan_count = int(np.isnan(embs).sum())
+
+    ok = (
+        len(passages) > 0
+        and embs.ndim == 2
+        and embs.shape[0] == len(passages)
+        and embs.dtype == np.float32
+        and dup_count == 0
+        and ctrl_count == 0
+        and nan_count == 0
+    )
+    print(
+        f"Index verification ({persist_dir}): passages={len(passages)}, embs={embs.shape}, "
+        f"dtype={embs.dtype}, duplicates={dup_count}, control_chars={ctrl_count}, nans={nan_count}, ok={ok}"
+    )
+    return ok
+
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Build or verify NeuroMed AI RAG knowledge base index.")
+    parser.add_argument("--verify", action="store_true", help="Verify passages.json and dense_embeddings.npy without rebuilding.")
+    args = parser.parse_args()
+    if args.verify:
+        sys.exit(0 if verify_index() else 1)
     build()

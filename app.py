@@ -122,6 +122,7 @@ from database import (
     get_lab_report_by_id,
     get_latest_lab_report_for_patient,
     get_patient_comparison_data,
+    get_patient_longitudinal_series,
     DEFAULT_DB_PATH
 )
 from lab_import import (
@@ -486,13 +487,6 @@ def login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "clinician":
-                return redirect(url_for("about"))
-            elif role == "lab_staff":
-                return redirect(url_for("home"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
             return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
@@ -575,13 +569,6 @@ def login():
     # Validate next_url to prevent open redirect attacks
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
-
-    if user["role"] == "admin":
-        return redirect(url_for("admin_dashboard"))
-    elif user["role"] == "lab_staff":
-        return redirect(url_for("home"))
-    elif user["role"] == "clinician":
-        return redirect(url_for("about"))
 
     return redirect(url_for("home"))
 
@@ -677,14 +664,7 @@ def change_password():
         if request.is_json:
             return jsonify({"success": True, "message": "Password changed successfully."}), 200
 
-        role = session.get("role")
-        if role == "clinician":
-            return redirect(url_for("about"))
-        elif role == "lab_staff":
-            return redirect(url_for("about"))
-        elif role == "admin":
-            return redirect(url_for("admin_dashboard"))
-        return redirect(url_for("about"))
+        return redirect(url_for("home"))
 
     return render_template("change_password.html")
 
@@ -702,12 +682,7 @@ def admin_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role in ("clinician", "lab_staff"):
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("admin_login.html", next_url=next_url, message=msg)
@@ -819,7 +794,7 @@ def admin_login():
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
 
-    return redirect(url_for("admin_dashboard"))
+    return redirect(url_for("home"))
 
 
 @app.route("/lab/login", methods=["GET", "POST"])
@@ -832,14 +807,7 @@ def lab_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "lab_staff":
-                return redirect(url_for("home"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role == "clinician":
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("lab_login.html", next_url=next_url, message=msg)
@@ -963,14 +931,7 @@ def technician_login():
     """
     if request.method == "GET":
         if "user_id" in session:
-            role = session.get("role")
-            if role == "technician":
-                return redirect(url_for("rag_monitor"))
-            elif role == "admin":
-                return redirect(url_for("admin_dashboard"))
-            elif role in ("clinician", "lab_staff"):
-                return redirect(url_for("about"))
-            return redirect(url_for("login"))
+            return redirect(url_for("home"))
         next_url = request.args.get("next") or ""
         msg = request.args.get("message")
         return render_template("technician_login.html", next_url=next_url, message=msg)
@@ -1082,7 +1043,7 @@ def technician_login():
     if next_url and is_safe_redirect_url(next_url):
         return redirect(next_url)
 
-    return redirect(url_for("rag_monitor"))
+    return redirect(url_for("home"))
 
 
 @app.route("/admin/dashboard", methods=["GET"])
@@ -1669,6 +1630,12 @@ def patient_compare_view(patient_id):
             db_path=db_path
         )
 
+        longitudinal_series = get_patient_longitudinal_series(
+            patient_id=patient_id,
+            comparison_type=comp_type,
+            db_path=db_path
+        )
+
         all_assessments = get_patient_history(patient_id, db_path=db_path)
         all_lab_reports = get_lab_reports(patient_id=patient_id, db_path=db_path)
 
@@ -1676,6 +1643,7 @@ def patient_compare_view(patient_id):
             "patient_compare.html",
             patient=patient,
             comparison=comparison,
+            longitudinal_series=longitudinal_series,
             comp_type=comp_type,
             id1=id1,
             id2=id2,
@@ -1707,6 +1675,24 @@ def api_patient_compare(patient_id):
         return jsonify({"success": True, "comparison": data})
     except Exception as e:
         logger.exception("API compare error for %s: %s", patient_id, e)
+        return jsonify({"success": False, "error": str(e)}), 500
+
+
+@app.route("/api/patient/<patient_id>/longitudinal", methods=["GET"])
+@roles_required("admin", "clinician", "lab_staff")
+def api_patient_longitudinal(patient_id):
+    """API endpoint returning multi-visit longitudinal comparison series and trend statistics."""
+    try:
+        db_path = get_active_db_path()
+        comp_type = request.args.get("type", "assessment")
+        data = get_patient_longitudinal_series(
+            patient_id=patient_id,
+            comparison_type=comp_type,
+            db_path=db_path
+        )
+        return jsonify({"success": True, "longitudinal": data}), 200
+    except Exception as e:
+        logger.exception("API longitudinal error for %s: %s", patient_id, e)
         return jsonify({"success": False, "error": str(e)}), 500
 
 
@@ -1790,11 +1776,15 @@ def patient_history_view(patient_id):
         
         history = get_patient_history(patient_id, db_path)
         lab_reports = get_lab_reports(patient_id=patient_id, db_path=db_path)
+        longitudinal_assessments = get_patient_longitudinal_series(patient_id, comparison_type="assessment", db_path=db_path)
+        longitudinal_lab = get_patient_longitudinal_series(patient_id, comparison_type="lab", db_path=db_path)
         return render_template(
             "patient_history.html",
             patient=patient,
             history=history,
-            lab_reports=lab_reports
+            lab_reports=lab_reports,
+            longitudinal_assessments=longitudinal_assessments,
+            longitudinal_lab=longitudinal_lab
         )
     except Exception as e:
         logger.exception("Error retrieving patient history for %s: %s", patient_id, e)
@@ -1951,6 +1941,8 @@ def historical_assessment_report(assessment_id):
         except Exception:
             pass
 
+        longitudinal_data = get_patient_longitudinal_series(assessment["patient_id"], db_path=db_path)
+
         return render_template(
             "result.html",
             prediction_text=pred_text,
@@ -1969,7 +1961,8 @@ def historical_assessment_report(assessment_id):
             assessment_date=formatted_date,
             is_historical=True,
             stored_leipzig_score=assessment.get("leipzig_score"),
-            model_version=assessment.get("model_version") or "v1.0.0"
+            model_version=assessment.get("model_version") or "v1.0.0",
+            longitudinal_data=longitudinal_data
         )
     except Exception as e:
         logger.exception("Error rendering historical assessment report #%s: %s", assessment_id, e)
@@ -2162,6 +2155,8 @@ def submit():
             db_path=db_path
         )
 
+        longitudinal_data = get_patient_longitudinal_series(patient_record["patient_id"], db_path=db_path)
+
         return render_template(
             "result.html",
             prediction_text=txt,
@@ -2180,7 +2175,8 @@ def submit():
             assessment_date=datetime.now().strftime("%B %d, %Y — %H:%M"),
             is_historical=False,
             stored_leipzig_score=leipzig_breakdown.get("total_score", 0),
-            model_version=model_ver
+            model_version=model_ver,
+            longitudinal_data=longitudinal_data
         )
     except (ValueError, TypeError) as ve:
         logger.warning("Validation error in /submit: %s", ve)
@@ -2506,6 +2502,14 @@ def api_rag_approve_document(doc_id):
         return jsonify({"success": False, "error": "Document submission not found."}), 404
 
     filename = doc["filename"]
+    if doc.get("review_status") == "approved":
+        return jsonify({
+            "success": True,
+            "already_approved": True,
+            "message": f"Document '{filename}' is already approved and indexed.",
+            "passages_count": doc.get("passages_count", 0)
+        }), 200
+
     src_path = doc["file_path"]
     dest_path = os.path.join("medical_docs", filename)
 
@@ -2529,6 +2533,7 @@ def api_rag_approve_document(doc_id):
         reviewed_by_name=username,
         review_notes=review_notes,
         passages_count=passages_count,
+        file_path=dest_path,
         db_path=db_path
     )
 
@@ -2812,14 +2817,27 @@ def api_chat():
             title = (user_msg[:40] + "...") if len(user_msg) > 40 else user_msg
             create_or_get_chat_session(session_id, user_id, username, title=title or "Clinical Consultation", db_path=db_path)
         else:
+            existing_sess = get_chat_session_by_id(session_id, db_path=db_path)
+            if existing_sess and existing_sess.get("user_id") != user_id and session.get("role") != "admin":
+                return jsonify({"response": "Unauthorized session access."}), 403
             create_or_get_chat_session(session_id, user_id, username, title="Clinical Consultation", db_path=db_path)
 
-        # Build turn context from DB if not provided by client
-        if client_history is not None:
-            chat_history = client_history
-        else:
-            db_msgs = get_chat_session_messages(session_id, db_path=db_path)
+        # Always prefer authoritative server-side SQLite session history.
+        db_msgs = get_chat_session_messages(session_id, db_path=db_path)
+        if db_msgs:
             chat_history = [{"role": m["role"], "content": m["content"]} for m in db_msgs[-6:]]
+        elif isinstance(client_history, list):
+            # Stateless fallback (new session with no DB turns yet): strip any
+            # client-forged assistant/system turns and cap/sanitize user-only turns.
+            chat_history = []
+            for item in client_history[-6:]:
+                if isinstance(item, dict) and item.get("role") == "user":
+                    content = str(item.get("content") or "").replace("\n", " ").strip()[:500]
+                    if content:
+                        chat_history.append({"role": "user", "content": content})
+            chat_history = chat_history[-4:]
+        else:
+            chat_history = []
 
         # Record user message turn
         add_chat_message(session_id, "user", user_msg, db_path=db_path)
@@ -2887,6 +2905,69 @@ def api_chat():
     except Exception as e:
         logger.exception("Chat API error: %s", e)
         return jsonify({"response": "An error occurred while processing your clinical query. Please try again or consult server logs."}), 500
+
+
+@app.route("/api/transcribe", methods=["POST"])
+@roles_required("admin", "clinician")
+def api_transcribe():
+    """
+    Server-side audio transcription fallback for browsers where Web Speech API
+    (webkitSpeechRecognition) fails with 'network' or is unsupported.
+    """
+    try:
+        audio_file = request.files.get("audio")
+        if not audio_file:
+            return jsonify({"success": False, "error": "No audio file provided."}), 400
+
+        audio_bytes = audio_file.read()
+        if not audio_bytes:
+            return jsonify({"success": False, "error": "Recorded audio is empty."}), 400
+        if len(audio_bytes) > 10 * 1024 * 1024:
+            return jsonify({"success": False, "error": "Audio recording exceeds 10 MB limit."}), 413
+
+        mime_type = (audio_file.mimetype or "audio/webm").split(";")[0].strip()
+        if not mime_type.startswith("audio/"):
+            mime_type = "audio/webm"
+
+        gemini_client = getattr(rag_assistant, "gemini_client", None)
+        if gemini_client:
+            try:
+                from google.genai import types
+                model_to_use = getattr(rag_assistant, "gemini_model", "gemini-flash-lite-latest")
+                response = gemini_client.models.generate_content(
+                    model=model_to_use,
+                    contents=[
+                        types.Part.from_bytes(data=audio_bytes, mime_type=mime_type),
+                        "Transcribe the spoken audio verbatim into plain text. Return ONLY the transcribed words with no commentary, quotes, or formatting. If the audio is silent or unintelligible, return an empty string.",
+                    ],
+                )
+                transcript = (response.text or "").strip() if response else ""
+                return jsonify({"success": True, "transcript": transcript, "engine": "gemini"})
+            except Exception as e:
+                logger.warning("Gemini audio transcription failed: %s", e)
+
+        openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
+        if openai_key:
+            try:
+                import io
+                from openai import OpenAI
+                client = OpenAI(api_key=openai_key)
+                ext = mime_type.split("/")[-1] if "/" in mime_type else "webm"
+                bio = io.BytesIO(audio_bytes)
+                bio.name = f"voice.{ext}"
+                result = client.audio.transcriptions.create(model="whisper-1", file=bio)
+                transcript = (getattr(result, "text", None) or "").strip()
+                return jsonify({"success": True, "transcript": transcript, "engine": "openai_whisper"})
+            except Exception as e:
+                logger.warning("OpenAI audio transcription failed: %s", e)
+
+        return jsonify({
+            "success": False,
+            "error": "Voice transcription requires an active internet connection for Gemini/OpenAI speech services. Please type your query."
+        }), 503
+    except Exception as e:
+        logger.exception("Audio transcribe API error: %s", e)
+        return jsonify({"success": False, "error": "Failed to process audio recording."}), 500
 
 
 @app.route("/uploads/<path:filename>")

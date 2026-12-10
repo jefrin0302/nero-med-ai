@@ -3,127 +3,134 @@ import React, { createContext, useContext, useState, useEffect } from 'react';
 const AuthContext = createContext();
 
 export const DEMO_USERS = {
-  ADMIN: {
+  admin: {
     id: 'usr-admin-01',
-    username: 'dr.sarah',
-    name: 'Dr. Sarah Lin',
-    title: 'Chief Medical Officer & Knowledge Custodian',
-    role: 'ADMIN',
-    department: 'Clinical Governance & AASLD Consortium',
+    username: 'admin',
+    password: 'AdminPassword123!',
+    name: 'Dr. Sarah Lin, MD',
+    title: 'Chief Medical Officer & Hospital Admin',
+    role: 'admin',
+    department: 'Hospital Administration & Governance',
     avatar: 'SL',
-    badgeColor: 'indigo'
+    badgeColor: 'bg-purple-100 text-purple-800 border-purple-200'
   },
-  TECHNICIAN: {
+  clinician: {
+    id: 'usr-clinician-01',
+    username: 'clinician',
+    password: 'ClinicianPassword123!',
+    name: 'Dr. Marcus Vance, MD',
+    title: 'Attending Hepatologist & Clinical Lead',
+    role: 'clinician',
+    department: 'Gastroenterology & Hepatology',
+    avatar: 'MV',
+    badgeColor: 'bg-blue-100 text-blue-800 border-blue-200'
+  },
+  lab_staff: {
+    id: 'usr-lab-01',
+    username: 'lab_staff',
+    password: 'LabstaffPassword123!',
+    name: 'Elena Rostova, MLS',
+    title: 'Senior Laboratory Diagnostic Specialist',
+    role: 'lab_staff',
+    department: 'Pathology & Clinical Biochemistry',
+    avatar: 'ER',
+    badgeColor: 'bg-emerald-100 text-emerald-800 border-emerald-200'
+  },
+  technician: {
     id: 'usr-tech-01',
-    username: 'alex.rivera',
-    name: 'Alex Rivera',
-    title: 'Lead RAG Infrastructure & MLOps Engineer',
-    role: 'TECHNICIAN',
-    department: 'Applied AI & Vector Systems Engineering',
+    username: 'technician',
+    password: 'TechnicianPassword123!',
+    name: 'Alex Rivera, CBET',
+    title: 'Lead Biomedical Equipment & Systems Technician',
+    role: 'technician',
+    department: 'Biomedical Engineering & Imaging Ops',
     avatar: 'AR',
-    badgeColor: 'cyan'
+    badgeColor: 'bg-cyan-100 text-cyan-800 border-cyan-200'
+  }
+};
+
+export const getRoleHome = (role) => {
+  const normalized = (role || '').toLowerCase();
+  switch (normalized) {
+    case 'admin':
+      return '/admin/home';
+    case 'clinician':
+      return '/clinician/home';
+    case 'lab_staff':
+      return '/lab/home';
+    case 'technician':
+      return '/technician/home';
+    default:
+      return '/login';
   }
 };
 
 export function AuthProvider({ children }) {
-  // Default to ADMIN for instant demo exploration, or check localStorage
   const [currentUser, setCurrentUser] = useState(() => {
-    const saved = localStorage.getItem('rag_control_role');
-    if (saved === 'TECHNICIAN') return DEMO_USERS.TECHNICIAN;
-    return DEMO_USERS.ADMIN;
+    try {
+      const stored = localStorage.getItem('healthcare_auth_session');
+      if (stored) {
+        const parsed = JSON.parse(stored);
+        if (parsed && parsed.role && DEMO_USERS[parsed.role]) {
+          return parsed;
+        }
+      }
+    } catch (e) {
+      console.warn('Failed to parse auth session:', e);
+    }
+    return null;
   });
 
-  const [currentPath, setCurrentPath] = useState(() => {
-    const saved = localStorage.getItem('rag_control_role');
-    return saved === 'TECHNICIAN' ? '/technician' : '/admin';
-  });
+  const [notificationCount, setNotificationCount] = useState(3);
 
-  const [accessDeniedMessage, setAccessDeniedMessage] = useState(null);
-
-  // Sync role to localStorage
+  // Sync session to localStorage
   useEffect(() => {
     if (currentUser) {
-      localStorage.setItem('rag_control_role', currentUser.role);
+      localStorage.setItem('healthcare_auth_session', JSON.stringify(currentUser));
+    } else {
+      localStorage.removeItem('healthcare_auth_session');
     }
   }, [currentUser]);
 
-  // Login method supporting both role-selection and credentials
-  const login = (roleSelected, credentials = {}) => {
-    const roleKey = (roleSelected || 'ADMIN').toUpperCase();
-    const targetUser = DEMO_USERS[roleKey] || DEMO_USERS.ADMIN;
-    setCurrentUser(targetUser);
-    const targetPath = roleKey === 'TECHNICIAN' ? '/technician' : '/admin';
-    setCurrentPath(targetPath);
-    setAccessDeniedMessage(null);
+  // Login handler accepting role key or credentials
+  const login = (roleOrUsername, password) => {
+    const key = (roleOrUsername || '').toLowerCase().trim();
+
+    // Check if directly matched a role key
+    if (DEMO_USERS[key]) {
+      const user = DEMO_USERS[key];
+      setCurrentUser(user);
+      return { success: true, user, redirectTo: getRoleHome(user.role) };
+    }
+
+    // Check credentials against demo users
+    const matched = Object.values(DEMO_USERS).find(
+      (u) => u.username.toLowerCase() === key && (!password || u.password === password)
+    );
+
+    if (matched) {
+      setCurrentUser(matched);
+      return { success: true, user: matched, redirectTo: getRoleHome(matched.role) };
+    }
+
+    return { success: false, error: 'Invalid username or password. Use demo quick-login.' };
   };
 
   const logout = () => {
     setCurrentUser(null);
-    setCurrentPath('/login');
-    localStorage.removeItem('rag_control_role');
-  };
-
-  // Quick Demo Role Switcher (accessible from top navbar)
-  const switchRole = (newRole) => {
-    const roleKey = (newRole || '').toUpperCase();
-    if (roleKey === 'TECHNICIAN') {
-      setCurrentUser(DEMO_USERS.TECHNICIAN);
-      setCurrentPath('/technician');
-    } else {
-      setCurrentUser(DEMO_USERS.ADMIN);
-      setCurrentPath('/admin');
-    }
-    setAccessDeniedMessage(null);
-  };
-
-  // Route Navigator with Strict Protection
-  const navigateTo = (path) => {
-    if (!currentUser) {
-      setCurrentPath('/login');
-      return;
-    }
-
-    if (path.startsWith('/technician') && currentUser.role !== 'TECHNICIAN') {
-      setAccessDeniedMessage({
-        attemptedPath: path,
-        requiredRole: 'TECHNICIAN',
-        currentRole: currentUser.role,
-        message: 'Access Denied: Administrative accounts do not have permission to modify vector embedding math or raw chunking configurations. Please switch to the Technician role to access this telemetry.'
-      });
-      return;
-    }
-
-    if (path.startsWith('/admin') && currentUser.role !== 'ADMIN') {
-      setAccessDeniedMessage({
-        attemptedPath: path,
-        requiredRole: 'ADMIN',
-        currentRole: currentUser.role,
-        message: 'Access Denied: Technical engineering accounts cannot publish or unpublish clinical governance documents directly. Please switch to the Clinical Admin role.'
-      });
-      return;
-    }
-
-    setAccessDeniedMessage(null);
-    setCurrentPath(path);
-  };
-
-  const clearAccessDenied = () => {
-    setAccessDeniedMessage(null);
+    localStorage.removeItem('healthcare_auth_session');
   };
 
   return (
     <AuthContext.Provider
       value={{
         currentUser,
-        currentPath,
         login,
         logout,
-        switchRole,
-        navigateTo,
-        accessDeniedMessage,
-        clearAccessDenied,
-        isAdmin: currentUser?.role === 'ADMIN',
-        isTechnician: currentUser?.role === 'TECHNICIAN',
+        getRoleHome,
+        notificationCount,
+        setNotificationCount,
+        isAuthenticated: !!currentUser,
       }}
     >
       {children}
@@ -138,4 +145,3 @@ export function useAuth() {
   }
   return context;
 }
-

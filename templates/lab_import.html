@@ -242,6 +242,7 @@
         {% if current_user.role in ('admin', 'clinician') %}
         <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
         <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
         {% endif %}
         {% if current_user.role == 'admin' %}
         <li><a class="nav-link-item" href="{{ url_for('admin_dashboard') }}"><i data-lucide="sliders"></i> Clinical Governance</a></li>
@@ -522,7 +523,7 @@
           </div>
 
           <!-- PANEL C: CLINICAL SIGNS & GENETICS -->
-          <div class="biomarker-section" style="border-left: 4px solid #6366f1;">
+          <div class="biomarker-section" style="border-left: 4px solid var(--primary);">
             <div class="biomarker-title" style="color: #4338ca; display: flex; align-items: center; gap: 8px;">
               <i data-lucide="eye"></i>
               <span>Panel C: Clinical Manifestations, Neuro-Cognitive &amp; Genetics</span>
@@ -739,7 +740,7 @@
   </main>
 
   <footer class="footer-custom">
-    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Intelligence & Laboratory Subsystem</p>
+    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Decision Support &amp; Laboratory Subsystem</p>
   </footer>
 
   <script>

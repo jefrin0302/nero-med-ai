@@ -14,7 +14,7 @@
 
   <!-- PWA Progressive Web App Meta -->
   <link rel="manifest" href="/manifest.json" />
-  <meta name="theme-color" content="#1e1b4b" />
+  <meta name="theme-color" content="#0f172a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="NeuroMed AI" />
@@ -33,11 +33,13 @@
   <style>
     /* Scoped Report Layout Customizations */
     .report-header {
-      background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+      background: #0f172a;
       color: white;
-      padding: 32px;
+      padding: 26px 30px;
       border-radius: var(--radius-lg);
-      margin-bottom: 28px;
+      border: 1px solid #1e293b;
+      border-left: 4px solid var(--primary);
+      margin-bottom: 24px;
     }
 
     .model-consensus-grid {
@@ -305,6 +307,7 @@
             Registry</a></li>
         <li><a class="nav-link-item" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base
             &amp; Guidelines</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
         {% endif %}
       </ul>
 
@@ -358,9 +361,9 @@
         <div style="font-size: 21px; font-weight: 800; color: #0f172a; display: flex; align-items: center; gap: 8px;">
           <span><i data-lucide="dna"
               style="width: 20px; height: 20px; display: inline-block; vertical-align: middle;"></i> NeuroMed AI
-            Hospital Clinical Intelligence</span>
+            Hospital Clinical Decision Support</span>
           <span
-            style="font-size: 10px; padding: 2px 7px; background: #e0e7ff; color: #3730a3; border-radius: 4px; font-weight: 800;">CDSS
+            style="font-size: 10px; padding: 2px 7px; background: #e8f1fb; color: #0f5298; border-radius: 4px; font-weight: 800;">CDSS
             REPORT</span>
         </div>
         <div style="font-size: 12px; color: #475569; margin-top: 3px;">
@@ -430,7 +433,7 @@
             {% else %}
             <span class="badge-live"
               style="background: var(--info-bg); color: var(--info-text); padding: 4px 10px; border-radius: 6px; font-size: 11px; font-weight: 700; text-transform: uppercase;">
-              <i data-lucide="sparkles"></i> Live Assessment
+              <i data-lucide="activity"></i> Live Assessment
             </span>
             {% endif %}
           </div>
@@ -1143,13 +1146,13 @@
 
   <!-- FOOTER -->
   <footer class="footer-custom">
-    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Intelligence &amp; Stacking Ensemble Decision Support System</p>
+    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Decision Support System</p>
   </footer>
 
   {% if current_user.role != 'lab_staff' %}
   <!-- PROMINENT FLOATING RAG CHATBOT WIDGET -->
   <div id="chat-toggle" onclick="toggleChat()"
-    style="position: fixed; bottom: 30px; right: 30px; background: linear-gradient(135deg, #4f46e5, #0ea5e9); color: white; border-radius: 50%; width: 66px; height: 66px; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 10px 28px rgba(79, 70, 229, 0.5); font-size: 28px; z-index: 10000; border: 3px solid #ffffff; transition: transform 0.2s ease;">
+    style="position: fixed; bottom: 24px; right: 24px; background: var(--primary); color: white; border-radius: 50%; width: 56px; height: 56px; display: flex; align-items: center; justify-content: center; cursor: pointer; box-shadow: 0 4px 12px rgba(15, 23, 42, 0.25); font-size: 24px; z-index: 10000; border: 2px solid #ffffff;">
     <i data-lucide="message-square"></i>
   </div>
 
@@ -1157,7 +1160,7 @@
     @keyframes popupSlideIn {
       from {
         opacity: 0;
-        transform: translateY(30px) scale(0.95);
+        transform: translateY(16px);
       }
 
       to {
@@ -1168,11 +1171,11 @@
   </style>
 
   <div id="chat-widget"
-    style="display: flex; position: fixed; bottom: 110px; right: 30px; width: 420px; height: 550px; background: var(--card-bg); border-radius: 20px; box-shadow: 0 20px 50px rgba(15, 23, 42, 0.25); border: 1px solid var(--border); flex-direction: column; overflow: hidden; z-index: 10000; font-family: inherit; animation: popupSlideIn 0.35s cubic-bezier(0.16, 1, 0.3, 1);">
+    style="display: flex; position: fixed; bottom: 92px; right: 24px; width: 420px; height: 540px; background: var(--card-bg); border-radius: 8px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.2); border: 1px solid var(--border); flex-direction: column; overflow: hidden; z-index: 10000; font-family: inherit; animation: popupSlideIn 0.2s ease-out;">
 
     <!-- CHAT HEADER -->
     <div
-      style="background: linear-gradient(135deg, #0f172a, #1e1b4b); color: white; padding: 14px 18px; font-weight: 800; font-size: 15px; display: flex; justify-content: space-between; align-items: center;">
+      style="background: #0f172a; color: white; padding: 14px 18px; font-weight: 700; font-size: 14px; border-bottom: 1px solid #1e293b; display: flex; justify-content: space-between; align-items: center;">
       <div style="display: flex; align-items: center; gap: 8px;">
         <i data-lucide="bot"></i>
         <span>NeuroMed Clinical Knowledge Copilot | Validated against AASLD &amp; EASL Literature</span>
@@ -1857,10 +1860,11 @@
               bDiv.appendChild(tDiv);
 
               const actRow = document.createElement('div');
-              actRow.style.cssText = 'display: flex; justify-content: flex-end; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 5px;';
+              actRow.style.cssText = 'display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px;';
+              attachSimplifyControl(bDiv, actRow, m.content, []);
               const spk = document.createElement('button');
               spk.type = 'button';
-              spk.style.cssText = 'background: var(--card-bg); border: 1px solid var(--border); color: var(--primary); font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 4px;';
+              spk.style.cssText = 'background: var(--card-bg); border: 1px solid var(--border); color: var(--primary); font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;';
               spk.innerHTML = '<i data-lucide="volume-2" style="width: 12px; height: 12px;"></i> Read Aloud';
               spk.onclick = () => speakBotText(m.content);
               actRow.appendChild(spk);
@@ -1874,6 +1878,101 @@
       } catch (e) {
         container.innerHTML = '<div style="color: var(--danger-text); padding: 10px;">Failed to load messages.</div>';
       }
+    }
+
+    function attachSimplifyControl(bubbleDiv, actionRow, originalText, contextChunks) {
+      let simplifiedText = null;
+      let simpleBox = null;
+      let isVisible = false;
+      let isLoading = false;
+
+      const simpBtn = document.createElement('button');
+      simpBtn.type = 'button';
+      simpBtn.className = 'report-simplify-btn';
+      simpBtn.style.cssText = 'background: var(--card-bg); border: 1px solid var(--border); color: var(--primary); font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;';
+      simpBtn.innerHTML = '<i data-lucide="align-left" style="width: 12px; height: 12px;"></i> <span>Simplify</span>';
+
+      simpBtn.onclick = async () => {
+        if (isLoading) return;
+        if (simplifiedText && simpleBox) {
+          isVisible = !isVisible;
+          simpleBox.style.display = isVisible ? 'block' : 'none';
+          simpBtn.innerHTML = isVisible
+            ? '<i data-lucide="eye-off" style="width: 12px; height: 12px;"></i> <span>Hide Simple</span>'
+            : '<i data-lucide="align-left" style="width: 12px; height: 12px;"></i> <span>Show Simple</span>';
+          if (typeof lucide !== 'undefined') lucide.createIcons();
+          return;
+        }
+
+        isLoading = true;
+        simpBtn.disabled = true;
+        simpBtn.style.opacity = '0.7';
+        simpBtn.innerHTML = '<span>Simplifying...</span>';
+
+        try {
+          const resp = await fetch('/api/rag/simplify', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRFToken': '{{ csrf_token() }}'
+            },
+            body: JSON.stringify({
+              original_answer: originalText,
+              context_chunks: Array.isArray(contextChunks) ? contextChunks : [],
+              csrf_token: '{{ csrf_token() }}'
+            })
+          });
+          const data = await resp.json();
+
+          if (!simpleBox) {
+            simpleBox = document.createElement('div');
+            simpleBox.className = 'report-simple-callout';
+            simpleBox.style.cssText = 'margin-top: 8px; padding: 10px 12px; border-radius: 6px; background: var(--card-bg); border: 1px solid var(--info-border); border-left: 3px solid var(--primary); font-size: 12.5px; line-height: 1.5; color: var(--text-main);';
+            bubbleDiv.appendChild(simpleBox);
+          }
+
+          if (!resp.ok || !data.success) {
+            simpleBox.style.borderColor = 'var(--danger-border)';
+            simpleBox.style.color = 'var(--danger-text)';
+            simpleBox.innerText = (data && data.error) || 'Unable to simplify this response.';
+            simpleBox.style.display = 'block';
+            isVisible = true;
+            simpBtn.innerHTML = '<i data-lucide="align-left" style="width: 12px; height: 12px;"></i> <span>Simplify</span>';
+          } else {
+            simplifiedText = data.simplified_text;
+            isVisible = true;
+            simpleBox.innerHTML = '';
+            const head = document.createElement('div');
+            head.style.cssText = 'font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: var(--primary); margin-bottom: 4px;';
+            head.innerText = 'Simple Explanation';
+            const body = document.createElement('div');
+            body.style.cssText = 'white-space: pre-wrap;';
+            body.innerText = formatBotResponse(simplifiedText);
+            simpleBox.appendChild(head);
+            simpleBox.appendChild(body);
+            simpleBox.style.display = 'block';
+            simpBtn.innerHTML = '<i data-lucide="eye-off" style="width: 12px; height: 12px;"></i> <span>Hide Simple</span>';
+          }
+        } catch (err) {
+          if (!simpleBox) {
+            simpleBox = document.createElement('div');
+            simpleBox.style.cssText = 'margin-top: 8px; padding: 8px 10px; border-radius: 6px; background: var(--danger-bg); color: var(--danger-text); font-size: 12px;';
+            bubbleDiv.appendChild(simpleBox);
+          }
+          simpleBox.innerText = 'Network error while simplifying response.';
+          simpleBox.style.display = 'block';
+          simpBtn.innerHTML = '<i data-lucide="align-left" style="width: 12px; height: 12px;"></i> <span>Simplify</span>';
+        } finally {
+          isLoading = false;
+          simpBtn.disabled = false;
+          simpBtn.style.opacity = '1';
+          if (typeof lucide !== 'undefined') lucide.createIcons();
+          const messagesEl = document.getElementById('chat-messages');
+          if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+        }
+      };
+
+      actionRow.appendChild(simpBtn);
     }
 
     async function sendChatMessage() {
@@ -1951,11 +2050,16 @@
         chatHistory.push({ role: 'assistant', content: cleanResponse });
 
         const actionRow = document.createElement('div');
-        actionRow.style.cssText = 'display: flex; justify-content: flex-end; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 5px;';
+        actionRow.style.cssText = 'display: flex; justify-content: flex-end; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; border-top: 1px solid var(--border); padding-top: 6px;';
+
+        const retrievedPassages = (data.telemetry && Array.isArray(data.telemetry.retrieved_passages))
+          ? data.telemetry.retrieved_passages
+          : [];
+        attachSimplifyControl(botDiv, actionRow, cleanResponse, retrievedPassages);
 
         const speakBtn = document.createElement('button');
         speakBtn.type = 'button';
-        speakBtn.style.cssText = 'background: var(--card-bg); border: 1px solid var(--border); color: var(--primary); font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 8px; cursor: pointer; display: flex; align-items: center; gap: 4px;';
+        speakBtn.style.cssText = 'background: var(--card-bg); border: 1px solid var(--border); color: var(--primary); font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 6px; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;';
         speakBtn.innerHTML = '<i data-lucide="volume-2" style="width: 12px; height: 12px;"></i> Read Aloud';
         speakBtn.onclick = () => speakBotText(cleanResponse);
         actionRow.appendChild(speakBtn);

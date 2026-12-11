@@ -1,4 +1,4 @@
-=<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
@@ -16,10 +16,12 @@
 
   <style>
     .history-header {
-      background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+      background: #0f172a;
       color: white;
-      padding: 30px;
+      padding: 24px 28px;
       border-radius: var(--radius-lg);
+      border: 1px solid #1e293b;
+      border-left: 4px solid var(--primary);
       margin-bottom: 24px;
     }
     .profile-card {
@@ -280,6 +282,9 @@
         <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
         <li><a class="nav-link-item active" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
         <li><a class="nav-link-item" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base &amp; Guidelines</a></li>
+        {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
+        <li><a class="nav-link-item" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
+        {% endif %}
       </ul>
 
       <div class="nav-right-actions">
@@ -705,7 +710,7 @@
 
   <!-- FOOTER -->
   <footer class="footer-custom">
-    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Intelligence & Assessment Records</p>
+    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Decision Support System</p>
   </footer>
 
   {% if current_user.role == 'admin' %}

@@ -19,7 +19,7 @@
       --bg-dark: #090d16;
       --card-dark: #0f172a;
       --card-border: rgba(99, 102, 241, 0.2);
-      --accent-indigo: #6366f1;
+      --accent-indigo: #0f5298;
       --accent-cyan: #06b6d4;
       --accent-emerald: #10b981;
       --accent-amber: #f59e0b;
@@ -40,13 +40,14 @@
 
     /* HERO BANNER */
     .hero-banner {
-      background: linear-gradient(135deg, #090d16 0%, #1e1b4b 50%, #0f172a 100%);
+      background: #0f172a;
       color: white;
-      padding: 32px;
+      padding: 26px 30px;
       border-radius: var(--radius-lg);
-      margin-bottom: 28px;
-      box-shadow: 0 15px 35px rgba(15, 23, 42, 0.15);
-      border: 1px solid rgba(255, 255, 255, 0.1);
+      margin-bottom: 24px;
+      box-shadow: var(--shadow-sm);
+      border: 1px solid #1e293b;
+      border-left: 4px solid var(--primary);
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -495,7 +496,7 @@
       color: white;
     }
     .btn-primary-sm:hover {
-      background: #4f46e5;
+      background: var(--primary-hover);
     }
     .btn-secondary-sm {
       background: #f1f5f9;
@@ -516,19 +517,19 @@
     .chunk-card {
       background: white;
       border: 1px solid #e2e8f0;
-      border-radius: 12px;
+      border-radius: 8px;
       padding: 18px;
       box-shadow: var(--shadow-sm);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
-      transition: transform 0.2s ease, box-shadow 0.2s ease;
+      transition: border-color 0.15s ease;
       position: relative;
-      border-top: 4px solid #6366f1;
+      border-top: 3px solid var(--primary);
     }
     .chunk-card:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08);
+      border-color: #cbd5e1;
+      box-shadow: var(--shadow-md);
     }
     .chunk-card.aasld { border-top-color: #10b981; }
     .chunk-card.easl { border-top-color: #3b82f6; }
@@ -728,6 +729,7 @@
           <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
           <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
           <li><a class="nav-link-item active" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base &amp; Guidelines</a></li>
+          <li><a class="nav-link-item" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
         {% endif %}
       </ul>
 
@@ -806,7 +808,7 @@
             Model: {{ rag_status.gemini_model }}
           </span>
           <span class="badge-pill guard">
-            [OPERATIONAL] Zero-Hallucination Guard: Active
+            [OPERATIONAL] Strict Citation Grounding: Active
           </span>
         {% else %}
           <span class="badge-pill active" style="background: rgba(16, 185, 129, 0.18); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.35);">

@@ -190,6 +190,14 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 # Register Authentication, RBAC, CSRF, and Session Hardening Middleware
 init_auth_middleware(app)
 
+# Register isolated Document Analyzer RAG Blueprint
+from document_analyzer import document_analyzer_bp
+app.register_blueprint(document_analyzer_bp)
+
+# Register isolated RAG Response Simplifier Blueprint
+from rag_simplify import simplify_bp
+app.register_blueprint(simplify_bp)
+
 
 @app.after_request
 def add_security_headers(response):

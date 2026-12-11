@@ -21,12 +21,14 @@
     }
 
     .compare-header {
-      background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+      background: #0f172a;
       color: white;
-      padding: 28px 32px;
+      padding: 24px 28px;
       border-radius: var(--radius-lg);
+      border: 1px solid #1e293b;
+      border-left: 4px solid var(--primary);
       margin-bottom: 24px;
-      box-shadow: var(--shadow-md);
+      box-shadow: var(--shadow-sm);
       display: flex;
       justify-content: space-between;
       align-items: center;
@@ -231,6 +233,9 @@
         <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
         <li><a class="nav-link-item" href="{{ url_for('patient_history_view', patient_id=patient.patient_id) }}"><i data-lucide="history"></i> Patient Timeline</a></li>
         <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
+        {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
+        <li><a class="nav-link-item" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
+        {% endif %}
       </ul>
 
       <div class="nav-right-actions">

@@ -15,7 +15,7 @@
   
   <!-- PWA Progressive Web App Meta -->
   <link rel="manifest" href="/manifest.json" />
-  <meta name="theme-color" content="#1e1b4b" />
+  <meta name="theme-color" content="#0f172a" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="NeuroMed AI" />
@@ -55,6 +55,7 @@
         {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
         <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
         <li><a class="nav-link-item" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base &amp; Guidelines</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
         {% endif %}
       </ul>
 
@@ -641,16 +642,16 @@
             <button type="button" class="btn-secondary" onclick="jumpToStep(3)">
               <i data-lucide="arrow-left"></i> <span>Back: Hepatic Panel</span>
             </button>
-            <button type="submit" id="btnSubmitAssessment" class="btn-prime" style="font-size: 16px; padding: 14px 36px;">
-              <i data-lucide="sparkles"></i> <span>RUN CLINICAL DIAGNOSTIC ASSESSMENT</span>
+            <button type="submit" id="btnSubmitAssessment" class="btn-prime" style="font-size: 15px; padding: 12px 28px;">
+              <i data-lucide="clipboard-check"></i> <span>Run Clinical Assessment</span>
             </button>
           </div>
         </section>
 
         <!-- SINGLE-PAGE SUBMIT BAR (SHOWN ONLY IN POWER MODE) -->
         <div class="single-page-submit-bar" style="display: none; text-align: center; margin-top: 36px; padding-top: 24px; border-top: 2px solid var(--border);">
-          <button type="submit" id="btnSubmitSinglePage" class="btn-prime" style="font-size: 16px; padding: 14px 44px;">
-            <i data-lucide="sparkles"></i> <span>RUN CLINICAL DIAGNOSTIC ASSESSMENT</span>
+          <button type="submit" id="btnSubmitSinglePage" class="btn-prime" style="font-size: 15px; padding: 12px 36px;">
+            <i data-lucide="clipboard-check"></i> <span>Run Clinical Assessment</span>
           </button>
         </div>
 
@@ -663,7 +664,7 @@
   <div id="diagnosticPipelineModal" class="pipeline-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pipelineTitle">
     <div class="pipeline-modal-card">
       <div class="pipeline-spinner-ring"></div>
-      <h2 id="pipelineTitle" class="pipeline-title">Clinical Diagnostic Intelligence Pipeline</h2>
+      <h2 id="pipelineTitle" class="pipeline-title">Clinical Diagnostic Pipeline</h2>
       <p class="pipeline-subtitle">Computing 4-Model Stacking Ensemble, Calibrated Meta-Probability &amp; SHAP Waterfall</p>
       
       <div class="pipeline-progress-track">
@@ -792,7 +793,7 @@
 
   <!-- FOOTER -->
   <footer class="footer-custom">
-    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Intelligence &amp; Stacking Ensemble Decision Support System</p>
+    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Decision Support System</p>
   </footer>
 
   <!-- JAVASCRIPT LOGIC -->

@@ -51,6 +51,9 @@
           <li><a class="nav-link-item" href="{{ url_for('admin_dashboard') }}"><i data-lucide="sliders"></i> Clinical Governance</a></li>
           {% endif %}
         {% endif %}
+        {% if current_user.is_authenticated and current_user.role == 'lab_staff' %}
+        <li><a class="nav-link-item" href="{{ url_for('lab_import_page') }}"><i data-lucide="flask-conical"></i> Lab Workstation</a></li>
+        {% endif %}
         <li><a class="nav-link-item active" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
         {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
         <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>

@@ -29,8 +29,13 @@
 
       <ul class="nav-links" id="main-nav-links">
         <li><a class="nav-link-item" href="{{ url_for('home') }}"><i data-lucide="home"></i> Home</a></li>
+        {% if current_user.is_authenticated and current_user.role == 'lab_staff' %}
+        <li><a class="nav-link-item" href="{{ url_for('lab_import_page') }}"><i data-lucide="flask-conical"></i> Lab Workstation</a></li>
+        {% endif %}
         <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
+        {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
         <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
+        {% endif %}
       </ul>
 
       <div class="nav-right-actions">
@@ -53,9 +58,15 @@
         {{ message or "The requested patient or clinical assessment record could not be found in the system database." }}
       </p>
       <div style="display: flex; gap: 12px; justify-content: center; flex-wrap: wrap;">
+        {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
         <a href="{{ url_for('patient_dashboard') }}" class="btn-prime" style="text-decoration: none; padding: 10px 24px;">
           <i data-lucide="users"></i> View Patient Registry
         </a>
+        {% elif current_user.is_authenticated and current_user.role == 'lab_staff' %}
+        <a href="{{ url_for('lab_import_page') }}" class="btn-prime" style="text-decoration: none; padding: 10px 24px;">
+          <i data-lucide="flask-conical"></i> Open Lab Workstation
+        </a>
+        {% endif %}
         <a href="{{ url_for('about') }}" class="btn-secondary" style="text-decoration: none; padding: 10px 24px;">
           <i data-lucide="clipboard-plus"></i> New Patient Assessment
         </a>

@@ -23,6 +23,7 @@ __pycache__/
 
 # Vector database local cache
 chroma_db/
+document_analyzer_store/
 backups/
 
 # Logs & temp files

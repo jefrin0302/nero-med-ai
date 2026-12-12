@@ -26,11 +26,11 @@
     .login-card {
       max-width: 440px;
       width: 100%;
-      background: white;
-      border-radius: 16px;
-      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
-      border: 1px solid #e2e8f0;
-      padding: 36px 32px;
+      background: var(--card-bg);
+      border-radius: 8px;
+      box-shadow: var(--shadow-md);
+      border: 1px solid var(--border);
+      padding: 32px;
     }
 
     .login-header {
@@ -50,25 +50,27 @@
     .form-group label {
       display: block;
       font-size: 13px;
-      font-weight: 700;
-      color: #334155;
+      font-weight: 600;
+      color: var(--text-bright);
       margin-bottom: 6px;
     }
 
     .form-control {
       width: 100%;
-      padding: 12px 14px;
-      border: 1.5px solid #cbd5e1;
-      border-radius: 8px;
+      padding: 11px 14px;
+      border: 1px solid var(--input-border);
+      border-radius: 6px;
       font-size: 14px;
+      background: var(--input-bg);
+      color: var(--text-bright);
       box-sizing: border-box;
-      transition: border-color 0.2s ease;
+      transition: border-color 0.15s ease;
     }
 
     .form-control:focus {
       outline: none;
-      border-color: var(--primary, #4f46e5);
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.12);
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px var(--primary-glow);
     }
 
     .alert-box {
@@ -92,13 +94,13 @@
     }
 
     .notice-box {
-      background: #f8fafc;
-      border: 1px solid #e2e8f0;
-      border-radius: 8px;
+      background: var(--table-stripe);
+      border: 1px solid var(--border);
+      border-radius: 6px;
       padding: 12px 14px;
-      font-size: 11px;
-      color: #64748b;
-      margin-top: 24px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 22px;
       line-height: 1.5;
       text-align: center;
     }
@@ -130,8 +132,8 @@
     <div class="login-card">
       <div class="login-header">
         <div class="login-icon"
-          style="display: flex; align-items: center; justify-content: center; margin: 0 auto 12px auto; width: 56px; height: 56px; border-radius: 14px; background: rgba(99, 102, 241, 0.1); color: var(--primary);">
-          <i data-lucide="lock" style="width: 28px; height: 28px;"></i>
+          style="display: flex; align-items: center; justify-content: center; margin: 0 auto 12px auto; width: 48px; height: 48px; border-radius: 8px; background: var(--primary-light); color: var(--primary);">
+          <i data-lucide="lock" style="width: 24px; height: 24px;"></i>
         </div>
         <h1 style="font-size: 24px; font-weight: 800; color: var(--dark); margin: 0 0 6px 0;">
           Clinician &amp; Staff Sign In
@@ -205,7 +207,7 @@
   </main>
 
   <footer class="footer-custom">
-    <p>© 2026 NeuroMed AI — Wilson's Disease Clinical Intelligence System</p>
+    <p>© 2026 NeuroMed AI | Wilson's Disease Clinical Decision Support System</p>
   </footer>
 
   <script>

@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Document Analyzer — NeuroMed AI</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/modern_theme.css') }}?v=3.5" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/document_analyzer.css') }}?v=1.0" />
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <script src="{{ url_for('static', filename='js/theme-nav.js') }}" defer></script>
+  <script>
+    (function () {
+      const savedTheme = localStorage.getItem('neuromed_theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+      document.documentElement.setAttribute('data-theme', savedTheme);
+    })();
+  </script>
+</head>
+
+<body>
+
+  <!-- NAVBAR -->
+  <header class="navbar-custom">
+    <div class="nav-container">
+      <div class="nav-brand-group">
+        <a class="brand-logo" href="{{ url_for('home') }}">
+          <i data-lucide="dna" class="brand-icon"></i>
+          <span>NeuroMed AI</span>
+          <span class="brand-badge">CDSS</span>
+        </a>
+      </div>
+
+      <ul class="nav-links" id="main-nav-links">
+        <li><a class="nav-link-item" href="{{ url_for('home') }}"><i data-lucide="home"></i> Home</a></li>
+        {% if current_user.is_authenticated and current_user.role == 'admin' %}
+        <li><a class="nav-link-item" href="{{ url_for('admin_dashboard') }}"><i data-lucide="sliders"></i> Clinical Governance</a></li>
+        {% endif %}
+        <li><a class="nav-link-item" href="{{ url_for('about') }}"><i data-lucide="clipboard-plus"></i> Diagnostic Intake</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('patient_dashboard') }}"><i data-lucide="users"></i> Patient Registry</a></li>
+        <li><a class="nav-link-item" href="{{ url_for('rag_monitor') }}"><i data-lucide="book-open"></i> Knowledge Base &amp; Guidelines</a></li>
+        <li><a class="nav-link-item active" href="{{ url_for('document_analyzer.document_analyzer_page') }}"><i data-lucide="file-search"></i> Document Analyzer</a></li>
+      </ul>
+
+      <div class="nav-right-actions">
+        <button type="button" class="theme-toggle-btn" id="themeToggleBtn" onclick="toggleTheme()" title="Toggle Hospital Dark/Light Mode" aria-label="Toggle theme">
+          <i data-lucide="moon" id="themeIcon"></i>
+        </button>
+
+        {% if current_user.is_authenticated %}
+        <span class="nav-user-pill">
+          <i data-lucide="user-check"></i>
+          <span>{{ current_user.full_name or current_user.username }}</span>
+          <span style="opacity: 0.4;">|</span>
+          <span class="role-text">{{ 'Dept. Head' if current_user.role == 'admin' else 'Clinician' }}</span>
+        </span>
+        <form method="POST" action="{{ url_for('logout') }}" style="display: inline; margin: 0; padding: 0;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button type="submit" class="nav-btn-logout" title="Sign Out">
+            <i data-lucide="log-out"></i>
+            <span>Sign Out</span>
+          </button>
+        </form>
+        {% endif %}
+
+        <button type="button" class="nav-toggle-btn" onclick="toggleNavMenu()" aria-label="Toggle navigation">
+          <i data-lucide="menu"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="main-wrapper" id="documentAnalyzerRoot" data-csrf-token="{{ csrf_token() }}">
+
+    <!-- HEADER BANNER -->
+    <div class="da-hero">
+      <div class="da-hero-inner">
+        <div>
+          <div class="da-hero-eyebrow">Clinical Document Q&amp;A</div>
+          <h1>
+            <i data-lucide="file-search" style="color: #60a5fa; width: 22px; height: 22px;"></i>
+            Document Analyzer
+          </h1>
+          <p>
+            Upload a medical letter, clinical note, research article, or guideline (PDF, DOCX, TXT). Responses are generated strictly from the uploaded document.
+          </p>
+        </div>
+        <div class="da-isolation-pill">
+          <i data-lucide="shield-check" style="width: 15px; height: 15px;"></i>
+          <span>Session-Scoped Index</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- TWO-SECTION SPLIT LAYOUT -->
+    <div class="da-workspace">
+
+      <!-- LEFT SECTION: DOCUMENT UPLOAD PANEL -->
+      <section class="da-panel" aria-label="Document Upload Panel">
+        <div class="da-panel-header">
+          <h2 class="da-panel-title">
+            <i data-lucide="upload-cloud" style="color: var(--primary);"></i>
+            Document Source
+          </h2>
+          <span id="daStatusBadge" class="da-status-badge da-status-idle">
+            <i data-lucide="file-clock"></i>
+            <span>No Document Loaded</span>
+          </span>
+        </div>
+
+        <div class="da-panel-body">
+          <input type="file" id="daFileInput" accept=".pdf,.docx,.txt" style="display: none;" />
+
+          <div id="daDropzone" class="da-dropzone" role="button" tabindex="0" aria-label="Upload clinical document">
+            <div class="da-dropzone-icon">
+              <i data-lucide="file-up" style="width: 22px; height: 22px;"></i>
+            </div>
+            <div class="da-dropzone-title">Drop your clinical document here</div>
+            <div class="da-dropzone-sub">
+              or click to browse medical letters, clinical notes, research papers, or guidelines (max 50 MB)
+            </div>
+            <div class="da-format-pills">
+              <span class="da-format-pill">.PDF</span>
+              <span class="da-format-pill">.DOCX</span>
+              <span class="da-format-pill">.TXT</span>
+            </div>
+          </div>
+
+          <div id="daUploadError" class="da-alert da-alert-error" style="display: none;"></div>
+
+          <div id="daActiveDocCard" class="da-doc-card" style="display: none;">
+            <div class="da-doc-row">
+              <div class="da-doc-icon">
+                <i data-lucide="file-text" style="width: 20px; height: 20px;"></i>
+              </div>
+              <div style="min-width: 0; flex: 1;">
+                <div id="daDocFilename" class="da-doc-name">-</div>
+                <div id="daDocMeta" class="da-doc-meta">-</div>
+              </div>
+            </div>
+
+            <div class="da-doc-stats">
+              <div class="da-stat-box">
+                <div id="daDocPages" class="da-stat-val">0</div>
+                <div class="da-stat-lbl">Pages</div>
+              </div>
+              <div class="da-stat-box">
+                <div id="daDocChunks" class="da-stat-val">0</div>
+                <div class="da-stat-lbl">Chunks</div>
+              </div>
+              <div class="da-stat-box">
+                <div id="daDocSize" class="da-stat-val">0 B</div>
+                <div class="da-stat-lbl">Size</div>
+              </div>
+            </div>
+
+            <div class="da-doc-actions">
+              <button type="button" id="daReplaceDocBtn" class="btn-secondary" style="flex: 1; justify-content: center;">
+                <i data-lucide="refresh-cw" style="width: 14px; height: 14px;"></i>
+                Upload New
+              </button>
+              <button type="button" id="daClearDocBtn" class="da-btn-danger-outline" style="flex: 1;">
+                <i data-lucide="trash-2" style="width: 14px; height: 14px;"></i>
+                Clear Document
+              </button>
+            </div>
+          </div>
+
+          <div class="da-guard-note">
+            <i data-lucide="lock" style="width: 15px; height: 15px; flex-shrink: 0; margin-top: 2px;"></i>
+            <div>
+              <strong>Strict Grounding &amp; Isolation:</strong> Uploaded files are chunked and embedded solely within your active session. The AI answers exclusively from this document and will not guess missing facts.
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- RIGHT SECTION: CHAT INTERFACE -->
+      <section class="da-panel da-chat-panel" aria-label="Document Q&A Chat">
+        <div class="da-panel-header">
+          <h2 class="da-panel-title">
+            <i data-lucide="message-square-text" style="color: var(--primary);"></i>
+            Document Q&amp;A Assistant
+          </h2>
+          <span style="font-size: 12px; color: var(--text-muted); font-weight: 600;">
+            Context-Only Retrieval
+          </span>
+        </div>
+
+        <div id="daChatMessages" class="da-chat-messages"></div>
+
+        <form id="daChatForm" class="da-chat-input-bar">
+          <textarea
+            id="daChatInput"
+            class="da-chat-textarea"
+            rows="1"
+            placeholder="Upload a PDF, DOCX, or TXT document first to start asking questions..."
+            disabled
+          ></textarea>
+          <button type="submit" id="daSendBtn" class="btn-prime" style="padding: 10px 18px;" disabled>
+            <i data-lucide="send" style="width: 15px; height: 15px;"></i>
+            <span>Send</span>
+          </button>
+        </form>
+      </section>
+
+    </div>
+
+  </main>
+
+  <footer class="footer-custom">
+    <p>© 2026 NeuroMed AI | Wilson's Disease Clinical Decision Support System</p>
+  </footer>
+
+  <script src="{{ url_for('static', filename='js/document_analyzer.js') }}?v=1.0" defer></script>
+</body>
+
+</html>

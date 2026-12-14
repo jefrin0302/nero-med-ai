@@ -2878,6 +2878,29 @@ def api_chat():
             return rag_assistant.ask_chatbot_with_telemetry(msg, patient_context=p_ctx, chat_history=history)
 
         reply, telemetry = _process_chat(user_msg, patient_context, chat_history)
+        if not isinstance(telemetry, dict):
+            telemetry = {}
+
+        grounding_report = telemetry.get("grounding_report")
+        validation_status = telemetry.get("validation_status")
+        if not validation_status and isinstance(grounding_report, dict):
+            validation_status = grounding_report.get("validation_status")
+
+        grounded_claim_ratio = telemetry.get("grounded_claim_ratio")
+        if grounded_claim_ratio is None and isinstance(grounding_report, dict):
+            grounded_claim_ratio = grounding_report.get("grounded_claim_ratio")
+            if grounded_claim_ratio is None:
+                grounded_claim_ratio = grounding_report.get("claim_support_ratio")
+
+        raw_flags = telemetry.get("contraindication_flags")
+        if raw_flags is None and isinstance(grounding_report, dict):
+            raw_flags = grounding_report.get("contraindication_flags") or grounding_report.get("contraindication_violations")
+        contraindication_flags = list(raw_flags) if raw_flags else []
+
+        telemetry["grounding_report"] = grounding_report
+        telemetry["validation_status"] = validation_status
+        telemetry["grounded_claim_ratio"] = grounded_claim_ratio
+        telemetry["contraindication_flags"] = contraindication_flags
 
         citations_json = json.dumps(telemetry.get("sources_cited", []))
 
@@ -2905,6 +2928,8 @@ def api_chat():
                 user_id=user_id,
                 username=username,
                 session_id=session_id,
+                validation_status=validation_status,
+                validation_details_json=grounding_report,
                 db_path=db_path
             )
         except Exception as log_err:
@@ -2919,7 +2944,11 @@ def api_chat():
         return jsonify({
             "response": reply,
             "session_id": session_id,
-            "telemetry": telemetry
+            "telemetry": telemetry,
+            "validation_status": validation_status,
+            "grounded_claim_ratio": grounded_claim_ratio,
+            "contraindication_flags": contraindication_flags,
+            "grounding_report": grounding_report,
         })
     except Exception as e:
         logger.exception("Chat API error: %s", e)

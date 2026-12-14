@@ -352,13 +352,24 @@ def init_db(db_path: Optional[str] = None) -> None:
                 retrieved_passages_count INTEGER DEFAULT 0,
                 sources_cited_json TEXT,
                 latency_ms REAL,
+                validation_status TEXT,
+                validation_details_json TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL,
                 FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id) ON DELETE SET NULL
             );
         """)
+        # Idempotent schema migration for pre-existing rag_query_logs tables
+        cursor.execute("PRAGMA table_info(rag_query_logs);")
+        existing_rag_log_cols = [row[1] for row in cursor.fetchall()]
+        if existing_rag_log_cols and "validation_status" not in existing_rag_log_cols:
+            cursor.execute("ALTER TABLE rag_query_logs ADD COLUMN validation_status TEXT;")
+        if existing_rag_log_cols and "validation_details_json" not in existing_rag_log_cols:
+            cursor.execute("ALTER TABLE rag_query_logs ADD COLUMN validation_details_json TEXT;")
+
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_created_at ON rag_query_logs(created_at);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_engine ON rag_query_logs(synthesis_engine);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_validation_status ON rag_query_logs(validation_status);")
 
         # 9. Certified Patient Laboratory Reports Table (Lab Staff Workstation)
         cursor.execute("""
@@ -1508,6 +1519,21 @@ def delete_chat_session(
 # RAG QUERY TELEMETRY & OBSERVABILITY
 # ==============================================================================
 
+def _serialize_validation_details(details: Any) -> Optional[str]:
+    """Serializes GroundingReport or dict validation details into compact JSON safely."""
+    if details is None:
+        return None
+    if isinstance(details, str):
+        stripped = details.strip()
+        return stripped if stripped else None
+    if hasattr(details, "to_dict") and callable(details.to_dict):
+        details = details.to_dict()
+    try:
+        return json.dumps(details, separators=(",", ":"), ensure_ascii=False, default=str)
+    except Exception:
+        return json.dumps({"raw": str(details)}, separators=(",", ":"), ensure_ascii=False)
+
+
 def log_rag_query(
     query_text: str,
     response_text: str,
@@ -1520,28 +1546,40 @@ def log_rag_query(
     user_id: Optional[int] = None,
     username: Optional[str] = None,
     session_id: Optional[str] = None,
+    validation_status: Optional[str] = None,
+    validation_details_json: Optional[Any] = None,
     db_path: Optional[str] = None
 ) -> int:
-    """Records real-time RAG query telemetry for the observability dashboard."""
+    """Records real-time RAG query telemetry and grounding validation details."""
+    resolved_status = validation_status
+    if not resolved_status and isinstance(validation_details_json, dict):
+        resolved_status = validation_details_json.get("validation_status")
+    elif not resolved_status and hasattr(validation_details_json, "validation_status"):
+        resolved_status = getattr(validation_details_json, "validation_status", None)
+
+    serialized_details = _serialize_validation_details(validation_details_json)
+
     with open_db(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO rag_query_logs (
                 user_id, username, session_id, query_text, response_text,
                 synthesis_engine, citation_valid, fallback_reason,
-                retrieved_passages_count, sources_cited_json, latency_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                retrieved_passages_count, sources_cited_json, latency_ms,
+                validation_status, validation_details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """, (
             user_id, username, session_id, query_text, response_text,
             synthesis_engine, citation_valid, fallback_reason,
-            retrieved_passages_count, sources_cited_json, latency_ms
+            retrieved_passages_count, sources_cited_json, latency_ms,
+            resolved_status, serialized_details
         ))
         conn.commit()
         return cursor.lastrowid
 
 
 def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
-    """Calculates aggregate quality and performance metrics for the RAG monitor dashboard."""
+    """Calculates aggregate quality, performance, and grounding validation metrics for the RAG monitor dashboard."""
     with open_db(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -1586,6 +1624,61 @@ def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
             except Exception:
                 pass
 
+        # Grounding validation telemetry aggregation (handles legacy NULL rows safely)
+        validation_status_counts: Dict[str, int] = {
+            "VERIFIED_GROUNDED": 0,
+            "PARTIAL_GROUNDED": 0,
+            "UNGROUNDED": 0,
+            "CONTRADICTED": 0,
+            "ABSTAINED": 0,
+        }
+        validated_count = 0
+        claim_ratios: List[float] = []
+
+        cursor.execute("PRAGMA table_info(rag_query_logs);")
+        cols = {r[1] for r in cursor.fetchall()}
+        if "validation_status" in cols and "validation_details_json" in cols:
+            cursor.execute("""
+                SELECT validation_status, validation_details_json
+                FROM rag_query_logs
+                WHERE validation_status IS NOT NULL OR validation_details_json IS NOT NULL;
+            """)
+            for v_row in cursor.fetchall():
+                v_status = v_row["validation_status"] if isinstance(v_row, sqlite3.Row) else v_row[0]
+                v_details_raw = v_row["validation_details_json"] if isinstance(v_row, sqlite3.Row) else v_row[1]
+
+                parsed_details = None
+                if v_details_raw:
+                    try:
+                        parsed = json.loads(v_details_raw) if isinstance(v_details_raw, str) else v_details_raw
+                        if isinstance(parsed, dict):
+                            parsed_details = parsed
+                    except Exception:
+                        parsed_details = None
+
+                if not v_status and parsed_details:
+                    v_status = parsed_details.get("validation_status")
+
+                if v_status:
+                    v_status_str = str(v_status).strip()
+                    if v_status_str:
+                        validated_count += 1
+                        validation_status_counts[v_status_str] = validation_status_counts.get(v_status_str, 0) + 1
+
+                if parsed_details is not None:
+                    ratio = parsed_details.get("grounded_claim_ratio")
+                    if ratio is None:
+                        ratio = parsed_details.get("claim_support_ratio")
+                    if ratio is not None:
+                        try:
+                            claim_ratios.append(float(ratio))
+                        except (TypeError, ValueError):
+                            pass
+
+        verified_count = validation_status_counts.get("VERIFIED_GROUNDED", 0)
+        verified_grounded_rate = round((verified_count / validated_count) * 100, 1) if validated_count > 0 else 0.0
+        avg_grounded_claim_ratio = round(sum(claim_ratios) / len(claim_ratios), 4) if claim_ratios else 0.0
+
         return {
             "total_queries": total,
             "valid_citations": valid,
@@ -1594,7 +1687,14 @@ def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
             "fallback_rate_pct": fallback_rate,
             "gemini_count": gemini,
             "avg_latency_ms": avg_latency,
-            "guideline_counts": guideline_counts
+            "guideline_counts": guideline_counts,
+            "validated_queries_count": validated_count,
+            "validation_status_counts": validation_status_counts,
+            "verified_grounded_rate": verified_grounded_rate,
+            "grounded_response_rate": verified_grounded_rate,
+            "contraindication_block_count": validation_status_counts.get("CONTRADICTED", 0),
+            "abstention_count": validation_status_counts.get("ABSTAINED", 0),
+            "avg_grounded_claim_ratio": avg_grounded_claim_ratio,
         }
 
 

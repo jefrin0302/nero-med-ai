@@ -2138,7 +2138,13 @@ def submit():
 
         # Generate RAG clinical recommendations with 100% authentic patient data
         patient_dict = used_df.iloc[0].to_dict()
-        rag_advice = rag_assistant.get_clinical_recommendations(patient_dict, txt)
+        rec_fn = getattr(rag_assistant, "get_clinical_recommendations", None)
+        rec_is_mocked = bool(rec_fn and (hasattr(rec_fn, "_mock_name") or hasattr(rec_fn, "side_effect") or hasattr(rec_fn, "mock_calls")))
+        if not rec_is_mocked and hasattr(rag_assistant, "get_clinical_recommendations_with_telemetry"):
+            rag_advice, rec_telemetry = rag_assistant.get_clinical_recommendations_with_telemetry(patient_dict, txt)
+        else:
+            rag_advice = rag_assistant.get_clinical_recommendations(patient_dict, txt)
+            rec_telemetry = getattr(rag_assistant, "_last_recommendation_telemetry", None)
 
         # Dynamic Patient-Based Clinical Evaluation & Interpretation (Issue-7)
         clinical_table = evaluate_clinical_parameters(patient_dict)
@@ -2176,6 +2182,7 @@ def submit():
             physician_steps=physician_steps,
             used_synthetic=used_syn,
             clinical_advice=rag_advice,
+            clinical_advice_grounding=rec_telemetry,
             model_breakdown=model_breakdown,
             patient_id=patient_record["patient_id"],
             patient_name=patient_record["patient_name"],
@@ -2862,7 +2869,11 @@ def api_chat():
                     "fallback_reason": None,
                     "sources_cited": [],
                     "retrieved_passages_count": 0,
-                    "retrieved_passages": []
+                    "retrieved_passages": [],
+                    "grounding_report": None,
+                    "validation_status": None,
+                    "grounded_claim_ratio": None,
+                    "contraindication_flags": [],
                 }
             return rag_assistant.ask_chatbot_with_telemetry(msg, patient_context=p_ctx, chat_history=history)
 

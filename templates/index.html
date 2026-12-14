@@ -474,6 +474,11 @@
           <a href="{{ url_for('rag_monitor') }}" class="btn-secondary" style="background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.18); color: #e2e8f0; border-radius: 6px; padding: 10px 16px; font-weight: 600; white-space: nowrap !important;">
             <i data-lucide="book-open"></i> Knowledge Base &amp; Guidelines
           </a>
+          {% if current_user.is_authenticated and current_user.role in ('admin', 'clinician') %}
+          <a href="{{ url_for('document_analyzer.document_analyzer_page') }}" class="btn-secondary" style="background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.18); color: #e2e8f0; border-radius: 6px; padding: 10px 16px; font-weight: 600; white-space: nowrap !important;">
+            <i data-lucide="file-search"></i> Document Analyzer
+          </a>
+          {% endif %}
           {% endif %}
         </div>
 

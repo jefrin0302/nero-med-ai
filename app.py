@@ -115,6 +115,7 @@ from database import (
     get_chat_session_messages,
     delete_chat_session,
     log_rag_query,
+    _serialize_validation_details,
     get_rag_metrics_summary,
     get_recent_rag_queries,
     create_lab_report,
@@ -1054,6 +1055,141 @@ def technician_login():
     return redirect(url_for("home"))
 
 
+def _safe_get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Fetches RAG validation & telemetry summary once with safe fallback defaults."""
+    defaults: Dict[str, Any] = {
+        "total_queries": 0,
+        "valid_citations": 0,
+        "pass_rate_pct": 100.0,
+        "fallback_count": 0,
+        "fallback_rate_pct": 0.0,
+        "gemini_count": 0,
+        "avg_latency_ms": 0.0,
+        "guideline_counts": {"AASLD": 0, "EASL-ERN": 0, "NIH": 0, "INASL/CPG": 0, "Other": 0},
+        "validated_queries_count": 0,
+        "validation_status_counts": {
+            "VERIFIED_GROUNDED": 0,
+            "PARTIAL_GROUNDED": 0,
+            "UNGROUNDED": 0,
+            "CONTRADICTED": 0,
+            "ABSTAINED": 0,
+        },
+        "verified_grounded_rate": 0.0,
+        "grounded_response_rate": 0.0,
+        "contraindication_block_count": 0,
+        "abstention_count": 0,
+        "avg_grounded_claim_ratio": 0.0,
+    }
+    try:
+        raw = get_rag_metrics_summary(db_path=db_path)
+        if not isinstance(raw, dict):
+            return defaults
+        merged = dict(defaults)
+        merged.update(raw)
+        if not isinstance(merged.get("guideline_counts"), dict):
+            merged["guideline_counts"] = dict(defaults["guideline_counts"])
+        status_counts = dict(defaults["validation_status_counts"])
+        if isinstance(raw.get("validation_status_counts"), dict):
+            for k, v in raw["validation_status_counts"].items():
+                status_counts[k] = v or 0
+        merged["validation_status_counts"] = status_counts
+        return merged
+    except Exception:
+        logger.exception("Failed to fetch RAG metrics summary; using safe fallback defaults")
+        return defaults
+
+
+def _scrub_phi_text(text: Optional[str], patient_name: str = "", patient_id: str = "") -> str:
+    """Removes patient identifiers from logged recommendation strings if present."""
+    cleaned = str(text or "")
+    for ident in (patient_name, patient_id):
+        ident_clean = (ident or "").strip()
+        if len(ident_clean) >= 2 and ident_clean.lower() not in ("anonymous patient", "unknown"):
+            cleaned = re.sub(re.escape(ident_clean), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _log_submit_recommendation_audit(
+    rag_advice: Optional[str],
+    rec_telemetry: Any,
+    pred_label: int,
+    patient_name: str,
+    patient_id: str,
+    db_path: Optional[str],
+) -> None:
+    """Persists exactly one non-PHI audit row into rag_query_logs for a /submit recommendation."""
+    tel = rec_telemetry if isinstance(rec_telemetry, dict) else {}
+    g_report = tel.get("grounding_report") if isinstance(tel.get("grounding_report"), dict) else {}
+
+    v_status = tel.get("validation_status") or g_report.get("validation_status")
+    claim_ratio = tel.get("grounded_claim_ratio")
+    if claim_ratio is None:
+        claim_ratio = g_report.get("grounded_claim_ratio")
+        if claim_ratio is None:
+            claim_ratio = g_report.get("claim_support_ratio")
+
+    raw_flags = tel.get("contraindication_flags")
+    if raw_flags is None:
+        raw_flags = g_report.get("contraindication_flags") or g_report.get("contraindication_violations")
+    flags = [str(f) for f in raw_flags] if isinstance(raw_flags, (list, tuple)) else []
+
+    sources = tel.get("sources_cited") if isinstance(tel.get("sources_cited"), list) else []
+    sources_json = json.dumps(sources)
+
+    summary_reason = _scrub_phi_text(g_report.get("summary_reason"), patient_name, patient_id) if g_report.get("summary_reason") else None
+
+    audit_details = {
+        "workflow": "clinical_recommendation",
+        "risk_category": "high_predicted_risk" if pred_label == 1 else "low_predicted_risk",
+        "validation_status": v_status,
+        "is_grounded": g_report.get("is_grounded"),
+        "grounded_claim_ratio": claim_ratio,
+        "citation_coverage_ratio": g_report.get("citation_coverage_ratio"),
+        "mean_canonical_overlap": g_report.get("mean_canonical_overlap"),
+        "numerical_grounding_passed": g_report.get("numerical_grounding_passed"),
+        "contraindication_passed": g_report.get("contraindication_passed"),
+        "total_claims": g_report.get("total_claims"),
+        "supported_claims_count": g_report.get("supported_claims_count"),
+        "partial_claims_count": g_report.get("partial_claims_count"),
+        "unsupported_claims_count": g_report.get("unsupported_claims_count"),
+        "contradicted_claims_count": g_report.get("contradicted_claims_count"),
+        "uncited_claims_count": g_report.get("uncited_claims_count"),
+        "contraindication_flags": flags,
+        "summary_reason": summary_reason,
+        "sources_cited": sources,
+    }
+    serialized_details = _serialize_validation_details(audit_details)
+
+    try:
+        passages_count = int(tel.get("retrieved_passages_count") or 0)
+    except (TypeError, ValueError):
+        passages_count = 0
+
+    try:
+        latency_ms = float(tel.get("latency_ms")) if tel.get("latency_ms") is not None else 0.0
+    except (TypeError, ValueError):
+        latency_ms = 0.0
+
+    safe_response = _scrub_phi_text(rag_advice, patient_name, patient_id)
+
+    log_rag_query(
+        query_text="Clinical recommendation request (/submit)",
+        response_text=safe_response,
+        synthesis_engine=str(tel.get("synthesis_engine") or "extractive"),
+        citation_valid=int(tel.get("citation_valid", 1) if tel.get("citation_valid") is not None else 1),
+        fallback_reason=tel.get("fallback_reason"),
+        retrieved_passages_count=passages_count,
+        sources_cited_json=sources_json,
+        latency_ms=latency_ms,
+        user_id=session.get("user_id"),
+        username=session.get("username"),
+        session_id=None,
+        validation_status=v_status,
+        validation_details_json=serialized_details,
+        db_path=db_path,
+    )
+
+
 @app.route("/admin/dashboard", methods=["GET"])
 @roles_required("admin")
 def admin_dashboard():
@@ -1072,7 +1208,7 @@ def admin_dashboard():
     all_docs = get_rag_documents(db_path=db_path)
     recent_audit = get_recent_audit_logs(limit=50, db_path=db_path)
     recent_queries = get_recent_rag_queries(limit=25, db_path=db_path)
-    rag_metrics = get_rag_metrics_summary(db_path=db_path)
+    rag_metrics = _safe_get_rag_metrics_summary(db_path=db_path)
     all_patients_list = get_all_patients(db_path=db_path)
     recent_patients = all_patients_list[:30] if all_patients_list else []
 
@@ -2169,6 +2305,19 @@ def submit():
             db_path=db_path
         )
 
+        # Persist single non-PHI audit record for /submit clinical recommendation
+        try:
+            _log_submit_recommendation_audit(
+                rag_advice=rag_advice,
+                rec_telemetry=rec_telemetry,
+                pred_label=pred,
+                patient_name=patient_record.get("patient_name", ""),
+                patient_id=patient_record.get("patient_id", ""),
+                db_path=db_path,
+            )
+        except Exception:
+            logger.exception("Failed to log /submit clinical recommendation audit telemetry")
+
         longitudinal_data = get_patient_longitudinal_series(patient_record["patient_id"], db_path=db_path)
 
         return render_template(
@@ -2210,7 +2359,7 @@ def submit():
 def rag_monitor():
     """Renders the real-time Clinical RAG Observability & Document Governance Dashboard."""
     db_path = app.config.get("DB_PATH")
-    metrics = get_rag_metrics_summary(db_path=db_path)
+    metrics = _safe_get_rag_metrics_summary(db_path=db_path)
     pending_docs = get_rag_documents(status="pending_approval", db_path=db_path)
     approved_docs = get_rag_documents(status="approved", db_path=db_path)
     rejected_docs = get_rag_documents(status="rejected", db_path=db_path)

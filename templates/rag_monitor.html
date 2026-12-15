@@ -212,6 +212,8 @@
     .kpi-card.amber::before { background: #f59e0b; }
     .kpi-card.indigo::before { background: #6366f1; }
     .kpi-card.cyan::before { background: #06b6d4; }
+    .kpi-card.rose::before { background: #ef4444; }
+    .kpi-card.slate::before { background: #64748b; }
 
     .kpi-label {
       font-size: 12px;
@@ -306,6 +308,11 @@
     .status-badge.rejected { background: #fee2e2; color: #b91c1c; }
     .status-badge.gemini { background: #e0e7ff; color: #4338ca; }
     .status-badge.extractive { background: #f3e8ff; color: #6b21a8; }
+    .status-badge.val-verified { background: #dcfce7; color: #15803d; border: 1px solid #bbf7d0; }
+    .status-badge.val-partial { background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; }
+    .status-badge.val-ungrounded { background: #fef3c7; color: #b45309; border: 1px solid #fde68a; }
+    .status-badge.val-contradicted { background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; }
+    .status-badge.val-abstained { background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; }
 
     /* ACTION BUTTONS */
     .btn-action {
@@ -852,6 +859,109 @@
     </div>
 
     <!-- ========================================================================= -->
+    <!-- RAG GROUNDING & VALIDATION METRICS (ALL AUTHORIZED MONITOR ROLES)         -->
+    <!-- ========================================================================= -->
+    {% set m = metrics or {} %}
+    {% set val_total = m.get('validated_queries_count', 0) or 0 %}
+    {% set status_counts = m.get('validation_status_counts') or {} %}
+    <section class="content-card" id="rag-grounding-metrics" style="margin-bottom: 26px;">
+      <div class="card-header-styled">
+        <span class="card-title-styled">
+          <i data-lucide="shield-check" style="width:16px;height:16px;color:#10b981;"></i>
+          RAG Grounding &amp; Validation Metrics
+        </span>
+        <span style="font-size: 12px; color: #64748b;">
+          Runtime Safety Gate Telemetry ({{ val_total }} validated {{ 'query' if val_total == 1 else 'queries' }})
+        </span>
+      </div>
+      <div class="card-body-styled">
+        {% if val_total == 0 %}
+        <div style="background: #f8fafc; border: 1px dashed #cbd5e1; border-radius: 10px; padding: 14px 18px; margin-bottom: 18px; font-size: 13px; color: #475569;">
+          No validated RAG responses have been recorded yet. Grounding metrics and status counts will populate automatically as clinicians query the chatbot or generate clinical recommendations.
+        </div>
+        {% endif %}
+
+        <div class="kpi-grid" style="grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); margin-bottom: 22px;">
+          <div class="kpi-card blue">
+            <div class="kpi-label">Total Validated Queries</div>
+            <div class="kpi-value">{{ val_total }}</div>
+            <div class="kpi-subtext">Out of {{ m.get('total_queries', 0) or 0 }} logged RAG queries</div>
+          </div>
+          <div class="kpi-card emerald">
+            <div class="kpi-label">Verified Grounded Rate</div>
+            <div class="kpi-value">{% if val_total > 0 %}{{ m.get('verified_grounded_rate', 0.0) }}%{% else %}N/A{% endif %}</div>
+            <div class="kpi-subtext">{{ status_counts.get('VERIFIED_GROUNDED', 0) }} fully verified responses</div>
+          </div>
+          <div class="kpi-card cyan">
+            <div class="kpi-label">Grounded Response Rate</div>
+            <div class="kpi-value">{% if val_total > 0 %}{{ m.get('grounded_response_rate', 0.0) }}%{% else %}N/A{% endif %}</div>
+            <div class="kpi-subtext">Proportion passing full claim verification</div>
+          </div>
+          <div class="kpi-card indigo">
+            <div class="kpi-label">Avg Grounded Claim Ratio</div>
+            <div class="kpi-value">{% if val_total > 0 %}{{ (m.get('avg_grounded_claim_ratio', 0.0) * 100)|round(1) }}%{% else %}N/A{% endif %}</div>
+            <div class="kpi-subtext">Mean per-query claim support ({{ m.get('avg_grounded_claim_ratio', 0.0) }})</div>
+          </div>
+          <div class="kpi-card rose">
+            <div class="kpi-label">Contraindication Blocks</div>
+            <div class="kpi-value">{{ m.get('contraindication_block_count', 0) or 0 }}</div>
+            <div class="kpi-subtext">Wilson safety guardrail interceptions</div>
+          </div>
+          <div class="kpi-card slate">
+            <div class="kpi-label">Safe Abstentions</div>
+            <div class="kpi-value">{{ m.get('abstention_count', 0) or 0 }}</div>
+            <div class="kpi-subtext">Insufficient-evidence abstentions</div>
+          </div>
+        </div>
+
+        <div style="overflow-x: auto;">
+          <table class="styled-table">
+            <thead>
+              <tr>
+                <th>Validation Status</th>
+                <th>Clinical Meaning</th>
+                <th>Count</th>
+                <th>Share of Validated</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><span class="status-badge val-verified">VERIFIED_GROUNDED</span></td>
+                <td>Fully grounded in approved clinical guidelines</td>
+                <td><strong>{{ status_counts.get('VERIFIED_GROUNDED', 0) }}</strong></td>
+                <td>{% if val_total > 0 %}{{ ((status_counts.get('VERIFIED_GROUNDED', 0) / val_total) * 100)|round(1) }}%{% else %}0.0%{% endif %}</td>
+              </tr>
+              <tr>
+                <td><span class="status-badge val-partial">PARTIAL_GROUNDED</span></td>
+                <td>Partially grounded; unsupported claims stripped or flagged</td>
+                <td><strong>{{ status_counts.get('PARTIAL_GROUNDED', 0) }}</strong></td>
+                <td>{% if val_total > 0 %}{{ ((status_counts.get('PARTIAL_GROUNDED', 0) / val_total) * 100)|round(1) }}%{% else %}0.0%{% endif %}</td>
+              </tr>
+              <tr>
+                <td><span class="status-badge val-ungrounded">UNGROUNDED</span></td>
+                <td>Insufficient supporting evidence; fell back safely</td>
+                <td><strong>{{ status_counts.get('UNGROUNDED', 0) }}</strong></td>
+                <td>{% if val_total > 0 %}{{ ((status_counts.get('UNGROUNDED', 0) / val_total) * 100)|round(1) }}%{% else %}0.0%{% endif %}</td>
+              </tr>
+              <tr>
+                <td><span class="status-badge val-contradicted">CONTRADICTED</span></td>
+                <td>Contradictory or unsafe medical claim blocked</td>
+                <td><strong>{{ status_counts.get('CONTRADICTED', 0) }}</strong></td>
+                <td>{% if val_total > 0 %}{{ ((status_counts.get('CONTRADICTED', 0) / val_total) * 100)|round(1) }}%{% else %}0.0%{% endif %}</td>
+              </tr>
+              <tr>
+                <td><span class="status-badge val-abstained">ABSTAINED</span></td>
+                <td>System declined to answer due to insufficient corpus evidence</td>
+                <td><strong>{{ status_counts.get('ABSTAINED', 0) }}</strong></td>
+                <td>{% if val_total > 0 %}{{ ((status_counts.get('ABSTAINED', 0) / val_total) * 100)|round(1) }}%{% else %}0.0%{% endif %}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- ========================================================================= -->
     <!-- TAB 1: OVERVIEW & TELEMETRY (TECHNICIAN ONLY)                             -->
     <!-- ========================================================================= -->
     {% if current_user.role == 'technician' %}
@@ -1291,6 +1401,7 @@
                 <th>User Query</th>
                 <th>Synthesis Engine</th>
                 <th>Citation Check</th>
+                <th>Validation Status</th>
                 <th>Latency</th>
                 <th>Passages</th>
               </tr>
@@ -1298,7 +1409,7 @@
             <tbody>
               {% if recent_queries|length == 0 %}
               <tr>
-                <td colspan="7" style="text-align: center; color: #94a3b8; padding: 30px;">
+                <td colspan="8" style="text-align: center; color: #94a3b8; padding: 30px;">
                   No clinical queries logged yet. Queries submitted via the consultation chat widget will appear here in real-time.
                 </td>
               </tr>
@@ -1322,6 +1433,21 @@
                   <span style="color: #10b981; font-weight: 700;">[PASS] Verified</span>
                   {% else %}
                   <span style="color: #ef4444; font-weight: 700;" title="{{ q.fallback_reason or 'Unverified citation' }}">[FALLBACK] Diverted</span>
+                  {% endif %}
+                </td>
+                <td>
+                  {% if q.validation_status == 'VERIFIED_GROUNDED' %}
+                  <span class="status-badge val-verified">VERIFIED_GROUNDED</span>
+                  {% elif q.validation_status == 'PARTIAL_GROUNDED' %}
+                  <span class="status-badge val-partial">PARTIAL_GROUNDED</span>
+                  {% elif q.validation_status == 'UNGROUNDED' %}
+                  <span class="status-badge val-ungrounded">UNGROUNDED</span>
+                  {% elif q.validation_status == 'CONTRADICTED' %}
+                  <span class="status-badge val-contradicted">CONTRADICTED</span>
+                  {% elif q.validation_status == 'ABSTAINED' %}
+                  <span class="status-badge val-abstained">ABSTAINED</span>
+                  {% else %}
+                  <span style="color: #94a3b8; font-size: 11px;">Legacy / N/A</span>
                   {% endif %}
                 </td>
                 <td>{{ q.latency_ms|round(1) if q.latency_ms else '--' }} ms</td>

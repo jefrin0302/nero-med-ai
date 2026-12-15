@@ -919,6 +919,65 @@
 
         </div>
 
+        <!-- RAG CLINICAL SAFETY & AUDIT SUMMARY -->
+        {% set rm = rag_metrics or {} %}
+        {% set rm_val = rm.get('validated_queries_count', 0) or 0 %}
+        {% set rm_counts = rm.get('validation_status_counts') or {} %}
+        {% set rm_blocks = rm.get('contraindication_block_count', 0) or 0 %}
+        {% set rm_abst = rm.get('abstention_count', 0) or 0 %}
+        {% set rm_ungr = rm_counts.get('UNGROUNDED', 0) or 0 %}
+        {% set rm_rate = rm.get('verified_grounded_rate', 0.0) %}
+        <div class="content-panel" id="rag-clinical-safety-summary" style="margin-top: 24px;">
+          <div class="panel-header">
+            <span class="panel-title" style="display: flex; align-items: center; gap: 8px;">
+              <i data-lucide="shield-alert" style="color: var(--admin-indigo);"></i> RAG Clinical Safety &amp; Audit Summary
+            </span>
+            <a href="{{ url_for('rag_monitor') }}" class="btn-action btn-action-outline">Open RAG Monitor</a>
+          </div>
+          <div class="panel-body">
+            {% if rm_val == 0 %}
+            <div style="background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; color: #475569;">
+              <strong>Awaiting Validated Telemetry:</strong> No validated RAG safety-gate entries recorded yet ({{ rm.get('total_queries', 0) or 0 }} legacy/total queries). Metrics will update automatically as clinical consultations and assessments run.
+            </div>
+            {% elif rm_blocks > 0 or rm_rate < 80.0 %}
+            <div style="background: #fef2f2; border: 1px solid #fecaca; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; color: #991b1b;">
+              <strong>Administrative Review Advised:</strong> {{ rm_blocks }} contraindication block(s) and {{ rm_abst }} safe abstention(s) logged ({{ rm_rate }}% verified grounded rate across {{ rm_val }} validated queries). Inspect the RAG audit log for safety events or corpus gaps.
+            </div>
+            {% else %}
+            <div style="background: #ecfdf5; border: 1px solid #a7f3d0; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; font-size: 13px; color: #065f46;">
+              <strong>Evidence Grounding Nominal:</strong> {{ rm_rate }}% of validated RAG responses are fully verified against approved clinical guidelines with 0 contraindication violations.
+            </div>
+            {% endif %}
+
+            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 14px;">
+              <div style="padding: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Total RAG Queries</div>
+                <div style="font-size: 24px; font-weight: 800; color: #0f172a; margin-top: 4px;">{{ rm.get('total_queries', 0) or 0 }}</div>
+              </div>
+              <div style="padding: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Total Validated Queries</div>
+                <div style="font-size: 24px; font-weight: 800; color: #0f172a; margin-top: 4px;">{{ rm_val }}</div>
+              </div>
+              <div style="padding: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Verified Response Rate</div>
+                <div style="font-size: 24px; font-weight: 800; color: #059669; margin-top: 4px;">{% if rm_val > 0 %}{{ rm_rate }}%{% else %}N/A{% endif %}</div>
+              </div>
+              <div style="padding: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Ungrounded Response Count</div>
+                <div style="font-size: 24px; font-weight: 800; color: #d97706; margin-top: 4px;">{{ rm_ungr }}</div>
+              </div>
+              <div style="padding: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Contraindication Block Count</div>
+                <div style="font-size: 24px; font-weight: 800; color: #dc2626; margin-top: 4px;">{{ rm_blocks }}</div>
+              </div>
+              <div style="padding: 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+                <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Abstention Count</div>
+                <div style="font-size: 24px; font-weight: 800; color: #475569; margin-top: 4px;">{{ rm_abst }}</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
       </div>
 
       <!-- ===================================================================== -->

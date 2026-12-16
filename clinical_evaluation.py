@@ -9,7 +9,14 @@ Provides:
 4. Separation of ML statistical predictions from clinical decision support.
 """
 
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
+
+from clinical_schema import (
+    ClinicalStatus,
+    PatientClinicalSchema,
+    evaluate_leipzig_score,
+    load_clinical_thresholds,
+)
 
 
 def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str, Any]]:
@@ -17,6 +24,9 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
     Evaluates each recorded clinical indicator against medical reference ranges,
     determining status badges dynamically from the actual measured value.
     """
+    cfg = load_clinical_thresholds()
+    ranges = cfg["reference_ranges"]
+
     table = []
 
     # Map of ordered keys with formatting & evaluation logic
@@ -24,6 +34,8 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
 
     for key in keys:
         raw_val = patient_dict[key]
+        if raw_val is None or (isinstance(raw_val, str) and raw_val.strip() == ""):
+            continue
         clean_name = key.replace("_", " ").title()
 
         # Handle demographic/non-biochemical fields
@@ -85,19 +97,20 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if key == "BMI":
             try:
                 bmi_val = float(raw_val)
-                if bmi_val < 18.5:
-                    b_cls, b_txt = "eval-abnormal-low", "Underweight (<18.5)"
-                elif 18.5 <= bmi_val <= 24.9:
-                    b_cls, b_txt = "eval-normal", "Normal (18.5–24.9)"
-                elif 25.0 <= bmi_val <= 29.9:
-                    b_cls, b_txt = "eval-abnormal-low", "Overweight (25–29.9)"
+                r_bmi = ranges["bmi"]
+                if bmi_val < r_bmi["underweight_lt"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Underweight (<{r_bmi['underweight_lt']})"
+                elif r_bmi["normal_min"] <= bmi_val <= r_bmi["normal_max"]:
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_bmi['normal_min']}–{r_bmi['normal_max']})"
+                elif r_bmi["overweight_min"] <= bmi_val <= r_bmi["overweight_max"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Overweight ({r_bmi['overweight_min']}–{r_bmi['overweight_max']})"
                 else:
-                    b_cls, b_txt = "eval-abnormal-high", "Obese (≥30)"
+                    b_cls, b_txt = "eval-abnormal-high", f"Obese (≥{r_bmi['obese_gte']})"
                 table.append({
-                    "label": "Body Mass Index (BMI)",
+                    "label": r_bmi["label"],
                     "raw_key": key,
                     "formatted_value": f"{bmi_val:.2f} kg/m²",
-                    "reference_boundary": "18.5 – 24.9 kg/m²",
+                    "reference_boundary": f"{r_bmi['normal_min']} – {r_bmi['normal_max']} kg/m²",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -111,19 +124,20 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "ceruloplasmin" in key.lower():
             try:
                 c_val = float(raw_val)
-                if c_val < 10.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Abnormally Low (<10 mg/dL)"
-                elif 10.0 <= c_val < 20.0:
-                    b_cls, b_txt = "eval-abnormal-low", "Borderline Low (10–20 mg/dL)"
-                elif 20.0 <= c_val <= 40.0:
-                    b_cls, b_txt = "eval-normal", "Normal (20–40 mg/dL)"
+                r_cp = ranges["ceruloplasmin"]
+                if c_val < r_cp["severe_low_lt"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Abnormally Low (<{r_cp['severe_low_lt']} mg/dL)"
+                elif r_cp["borderline_low_min"] <= c_val < r_cp["normal_min"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Borderline Low ({r_cp['borderline_low_min']}–{r_cp['normal_min']} mg/dL)"
+                elif r_cp["normal_min"] <= c_val <= r_cp["normal_max"]:
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_cp['normal_min']}–{r_cp['normal_max']} mg/dL)"
                 else:
-                    b_cls, b_txt = "eval-neutral", "Elevated (>40 mg/dL)"
+                    b_cls, b_txt = "eval-neutral", f"Elevated (>{r_cp['normal_max']} mg/dL)"
                 table.append({
-                    "label": "Serum Ceruloplasmin",
+                    "label": r_cp["label"],
                     "raw_key": key,
                     "formatted_value": f"{c_val:.2f} mg/dL",
-                    "reference_boundary": "20.0 – 40.0 mg/dL",
+                    "reference_boundary": f"{r_cp['normal_min']} – {r_cp['normal_max']} mg/dL",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -135,17 +149,18 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if key == "Copper in Blood Serum":
             try:
                 cu_b = float(raw_val)
-                if cu_b > 140.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated (>140 µg/dL)"
-                elif cu_b < 70.0:
-                    b_cls, b_txt = "eval-abnormal-low", "Low (<70 µg/dL)"
+                r_cu = ranges["total_serum_copper"]
+                if cu_b > r_cu["elevated_gt"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated (>{r_cu['elevated_gt']} µg/dL)"
+                elif cu_b < r_cu["low_lt"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Low (<{r_cu['low_lt']} µg/dL)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (70–140 µg/dL)"
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_cu['normal_min']}–{r_cu['normal_max']} µg/dL)"
                 table.append({
-                    "label": "Total Serum Copper",
+                    "label": r_cu["label"],
                     "raw_key": key,
                     "formatted_value": f"{cu_b:.2f} µg/dL",
-                    "reference_boundary": "70.0 – 140.0 µg/dL",
+                    "reference_boundary": f"{r_cu['normal_min']} – {r_cu['normal_max']} µg/dL",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -157,15 +172,16 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "free copper" in key.lower():
             try:
                 f_cu = float(raw_val)
-                if f_cu > 15.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated Free Copper (>15 µg/dL)"
+                r_fcu = ranges["free_serum_copper"]
+                if f_cu > r_fcu["elevated_gt"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated Free Copper (>{r_fcu['elevated_gt']} µg/dL)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Within Limit (<15 µg/dL)"
+                    b_cls, b_txt = "eval-normal", f"Within Limit (<{r_fcu['elevated_gt']} µg/dL)"
                 table.append({
                     "label": "Free (Non-Ceruloplasmin) Copper",
                     "raw_key": key,
                     "formatted_value": f"{f_cu:.2f} µg/dL",
-                    "reference_boundary": "< 15.0 µg/dL",
+                    "reference_boundary": f"< {r_fcu['elevated_gt']} µg/dL",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -177,17 +193,18 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "copper in urine" in key.lower() or "urinary" in key.lower():
             try:
                 u_cu = float(raw_val)
-                if u_cu > 100.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Pathologically Elevated (>100 µg/24h)"
-                elif 40.0 <= u_cu <= 100.0:
-                    b_cls, b_txt = "eval-abnormal-low", "Intermediate Elevation (40–100 µg/24h)"
+                r_ucu = ranges["urinary_copper_24h"]
+                if u_cu > r_ucu["marked_gt"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Pathologically Elevated (>{r_ucu['marked_gt']} µg/24h)"
+                elif r_ucu["intermediate_min"] <= u_cu <= r_ucu["intermediate_max"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Intermediate Elevation ({r_ucu['intermediate_min']}–{r_ucu['intermediate_max']} µg/24h)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (<40 µg/24h)"
+                    b_cls, b_txt = "eval-normal", f"Normal (<{r_ucu['normal_lt']} µg/24h)"
                 table.append({
-                    "label": "24h Urinary Copper Excretion",
+                    "label": r_ucu["label"],
                     "raw_key": key,
                     "formatted_value": f"{u_cu:.2f} µg/24h",
-                    "reference_boundary": "< 40.0 µg/24h",
+                    "reference_boundary": f"< {r_ucu['normal_lt']} µg/24h",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -199,15 +216,16 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if key == "ALT":
             try:
                 alt = float(raw_val)
-                if alt > 40.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated Transaminase (>40 U/L)"
+                r_alt = ranges["alt"]
+                if alt > r_alt["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated Transaminase (>{r_alt['normal_max']} U/L)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (≤40 U/L)"
+                    b_cls, b_txt = "eval-normal", f"Normal (≤{r_alt['normal_max']} U/L)"
                 table.append({
-                    "label": "Alanine Aminotransferase (ALT)",
+                    "label": r_alt["label"],
                     "raw_key": key,
                     "formatted_value": f"{alt:.2f} U/L",
-                    "reference_boundary": "< 40.0 U/L",
+                    "reference_boundary": f"< {r_alt['normal_max']} U/L",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -219,15 +237,16 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if key == "AST":
             try:
                 ast = float(raw_val)
-                if ast > 40.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated Transaminase (>40 U/L)"
+                r_ast = ranges["ast"]
+                if ast > r_ast["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated Transaminase (>{r_ast['normal_max']} U/L)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (≤40 U/L)"
+                    b_cls, b_txt = "eval-normal", f"Normal (≤{r_ast['normal_max']} U/L)"
                 table.append({
-                    "label": "Aspartate Aminotransferase (AST)",
+                    "label": r_ast["label"],
                     "raw_key": key,
                     "formatted_value": f"{ast:.2f} U/L",
-                    "reference_boundary": "< 40.0 U/L",
+                    "reference_boundary": f"< {r_ast['normal_max']} U/L",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -239,17 +258,18 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "bilirubin" in key.lower():
             try:
                 bili = float(raw_val)
-                if bili > 1.2:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated Bilirubin (>1.2 mg/dL)"
-                elif bili < 0.2:
-                    b_cls, b_txt = "eval-abnormal-low", "Low Bilirubin (<0.2 mg/dL)"
+                r_bili = ranges["total_bilirubin"]
+                if bili > r_bili["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated Bilirubin (>{r_bili['normal_max']} mg/dL)"
+                elif bili < r_bili["normal_min"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Low Bilirubin (<{r_bili['normal_min']} mg/dL)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (0.2–1.2 mg/dL)"
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_bili['normal_min']}–{r_bili['normal_max']} mg/dL)"
                 table.append({
-                    "label": "Total Bilirubin",
+                    "label": r_bili["label"],
                     "raw_key": key,
                     "formatted_value": f"{bili:.2f} mg/dL",
-                    "reference_boundary": "0.2 – 1.2 mg/dL",
+                    "reference_boundary": f"{r_bili['normal_min']} – {r_bili['normal_max']} mg/dL",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -261,17 +281,18 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "albumin" in key.lower():
             try:
                 alb = float(raw_val)
-                if alb < 3.5:
-                    b_cls, b_txt = "eval-abnormal-low", "Low Albumin (<3.5 g/dL)"
-                elif alb > 5.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated Albumin (>5.0 g/dL)"
+                r_alb = ranges["albumin"]
+                if alb < r_alb["normal_min"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Low Albumin (<{r_alb['normal_min']} g/dL)"
+                elif alb > r_alb["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated Albumin (>{r_alb['normal_max']} g/dL)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (3.5–5.0 g/dL)"
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_alb['normal_min']}–{r_alb['normal_max']} g/dL)"
                 table.append({
-                    "label": "Serum Albumin",
+                    "label": r_alb["label"],
                     "raw_key": key,
                     "formatted_value": f"{alb:.2f} g/dL",
-                    "reference_boundary": "3.5 – 5.0 g/dL",
+                    "reference_boundary": f"{r_alb['normal_min']} – {r_alb['normal_max']} g/dL",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -283,17 +304,18 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "alkaline phosphatase" in key.lower() or key == "Alkaline Phosphatase (ALP)":
             try:
                 alp = float(raw_val)
-                if alp > 130.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated ALP (>130 U/L)"
-                elif alp < 40.0:
-                    b_cls, b_txt = "eval-abnormal-low", "Low ALP (<40 U/L)"
+                r_alp = ranges["alkaline_phosphatase_alp"]
+                if alp > r_alp["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated ALP (>{r_alp['normal_max']} U/L)"
+                elif alp < r_alp["normal_min"]:
+                    b_cls, b_txt = "eval-abnormal-low", f"Low ALP (<{r_alp['normal_min']} U/L)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (40–130 U/L)"
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_alp['normal_min']}–{r_alp['normal_max']} U/L)"
                 table.append({
-                    "label": "Alkaline Phosphatase (ALP)",
+                    "label": r_alp["label"],
                     "raw_key": key,
                     "formatted_value": f"{alp:.2f} U/L",
-                    "reference_boundary": "40.0 – 130.0 U/L",
+                    "reference_boundary": f"{r_alp['normal_min']} – {r_alp['normal_max']} U/L",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -305,17 +327,18 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "prothrombin" in key.lower() or "inr" in key.lower():
             try:
                 inr = float(raw_val)
-                if inr > 1.2:
-                    b_cls, b_txt = "eval-abnormal-high", "Prolonged Coagulation (>1.2)"
-                elif inr < 0.8:
-                    b_cls, b_txt = "eval-neutral", "Shortened (<0.8)"
+                r_inr = ranges["prothrombin_time_inr"]
+                if inr > r_inr["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Prolonged Coagulation (>{r_inr['normal_max']})"
+                elif inr < r_inr["normal_min"]:
+                    b_cls, b_txt = "eval-neutral", f"Shortened (<{r_inr['normal_min']})"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (0.8–1.2)"
+                    b_cls, b_txt = "eval-normal", f"Normal ({r_inr['normal_min']}–{r_inr['normal_max']})"
                 table.append({
-                    "label": "Prothrombin Time / INR",
+                    "label": r_inr["label"],
                     "raw_key": key,
                     "formatted_value": f"{inr:.2f}",
-                    "reference_boundary": "0.8 – 1.2",
+                    "reference_boundary": f"{r_inr['normal_min']} – {r_inr['normal_max']}",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -327,15 +350,16 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
         if "ggt" in key.lower() or "gamma-glutamyl" in key.lower():
             try:
                 ggt = float(raw_val)
-                if ggt > 50.0:
-                    b_cls, b_txt = "eval-abnormal-high", "Elevated GGT (>50 U/L)"
+                r_ggt = ranges["gamma_glutamyl_transferase_ggt"]
+                if ggt > r_ggt["normal_max"]:
+                    b_cls, b_txt = "eval-abnormal-high", f"Elevated GGT (>{r_ggt['normal_max']} U/L)"
                 else:
-                    b_cls, b_txt = "eval-normal", "Normal (≤50 U/L)"
+                    b_cls, b_txt = "eval-normal", f"Normal (≤{r_ggt['normal_max']} U/L)"
                 table.append({
-                    "label": "Gamma-Glutamyl Transferase (GGT)",
+                    "label": r_ggt["label"],
                     "raw_key": key,
                     "formatted_value": f"{ggt:.2f} U/L",
-                    "reference_boundary": "< 50.0 U/L",
+                    "reference_boundary": f"< {r_ggt['normal_max']} U/L",
                     "badge_class": b_cls,
                     "badge_text": b_txt
                 })
@@ -482,152 +506,72 @@ def evaluate_clinical_parameters(patient_dict: Dict[str, Any]) -> List[Dict[str,
 
 def calculate_patient_leipzig_breakdown(patient_dict: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Calculates Leipzig criteria contribution strictly from the active patient's actual measurements.
-    Does NOT award points for criteria that the patient does not satisfy.
-    Explicitly documents unassessed criteria with 0 points.
+    Calculates complete 7-domain EASL/AASLD Leipzig criteria contribution strictly
+    from the tri-state Pydantic PatientClinicalSchema and externalized YAML thresholds.
+    Never fabricates normal values for missing/UNASSESSED fields.
     """
+    cfg = load_clinical_thresholds()
+    patient = PatientClinicalSchema.from_legacy_dict(patient_dict, thresholds=cfg)
+    result = evaluate_leipzig_score(patient, thresholds=cfg)
+
     criteria_list = []
-    total_score = 0
+    unassessed_list = []
 
-    # 1. Kayser-Fleischer Rings (Slit-lamp exam)
-    kfr = patient_dict.get("Kayser-Fleischer Rings")
-    try:
-        kfr_val = int(float(kfr)) if kfr is not None else 0
-        if kfr_val == 1:
-            points = 2
-            note = "Corneal copper deposition observed"
-            satisfied = True
+    for dom_id, dom_eval in result.domain_breakdown.items():
+        if dom_eval.status == ClinicalStatus.UNASSESSED:
+            unassessed_list.append(f"{dom_eval.display_name}: {dom_eval.rationale} (0 pts)")
         else:
-            points = 0
-            note = "Absent on examination (0 pts)"
-            satisfied = False
-    except (ValueError, TypeError):
-        points = 0
-        note = "Not available / unassessed (0 pts)"
-        satisfied = False
-    total_score += points
-    criteria_list.append({
-        "name": "Kayser-Fleischer Rings",
-        "points": points,
-        "note": note,
-        "satisfied": satisfied
-    })
+            criteria_list.append({
+                "domain_id": dom_id,
+                "name": dom_eval.display_name,
+                "points": dom_eval.points,
+                "note": dom_eval.rationale,
+                "satisfied": dom_eval.status == ClinicalStatus.PRESENT and dom_eval.points > 0,
+                "status": dom_eval.status.value,
+                "warnings": dom_eval.warnings,
+            })
 
-    # 2. Serum Ceruloplasmin
-    cerulo = patient_dict.get("Ceruloplasmin Level")
-    try:
-        c_val = float(cerulo) if cerulo is not None else 30.0
-        if c_val < 10.0:
-            points = 2
-            note = f"Measured {c_val:.1f} mg/dL (< 10 mg/dL)"
-            satisfied = True
-        elif 10.0 <= c_val < 20.0:
-            points = 1
-            note = f"Measured {c_val:.1f} mg/dL (10–19.9 mg/dL)"
-            satisfied = True
-        else:
-            points = 0
-            note = f"Measured {c_val:.1f} mg/dL (Normal ≥ 20 mg/dL)"
-            satisfied = False
-    except (ValueError, TypeError):
-        points = 0
-        note = "Unassessed (0 pts)"
-        satisfied = False
-    total_score += points
-    criteria_list.append({
-        "name": "Serum Ceruloplasmin",
-        "points": points,
-        "note": note,
-        "satisfied": satisfied
-    })
-
-    # 3. 24-Hour Urinary Copper Excretion
-    u_cu = patient_dict.get("Copper in Urine")
-    try:
-        u_val = float(u_cu) if u_cu is not None else 20.0
-        if u_val > 100.0:
-            points = 2
-            note = f"Measured {u_val:.1f} µg/24h (> 100 µg/24h)"
-            satisfied = True
-        elif 40.0 <= u_val <= 100.0:
-            points = 1
-            note = f"Measured {u_val:.1f} µg/24h (40–100 µg/24h)"
-            satisfied = True
-        else:
-            points = 0
-            note = f"Measured {u_val:.1f} µg/24h (Normal < 40 µg/24h)"
-            satisfied = False
-    except (ValueError, TypeError):
-        points = 0
-        note = "Unassessed (0 pts)"
-        satisfied = False
-    total_score += points
-    criteria_list.append({
-        "name": "24h Urinary Copper Excretion",
-        "points": points,
-        "note": note,
-        "satisfied": satisfied
-    })
-
-    # 4. ATP7B Gene Mutation
-    gene = patient_dict.get("ATB7B Gene Mutation")
-    try:
-        g_val = int(float(gene)) if gene is not None else 0
-        if g_val == 1:
-            points = 2
-            note = "Pathogenic mutation detected"
-            satisfied = True
-        else:
-            points = 0
-            note = "No mutation detected (0 pts)"
-            satisfied = False
-    except (ValueError, TypeError):
-        points = 0
-        note = "Unassessed (0 pts)"
-        satisfied = False
-    total_score += points
-    criteria_list.append({
-        "name": "ATP7B Gene Mutation Analysis",
-        "points": points,
-        "note": note,
-        "satisfied": satisfied
-    })
-
-    # Unassessed criteria (explicitly documented with 0 points)
-    unassessed_list = [
-        "Hepatic Copper Content (Liver Biopsy): Quantification not performed (0 pts)",
-        "Coombs-Negative Hemolytic Anemia: Not evaluated in panel (0 pts)",
-        "Formal Specialist Neurological Examination / Brain MRI: Assessment score recorded contextually; formal Leipzig points not assumed (0 pts)"
-    ]
-
-    # Clinical interpretation text
+    total_score = result.confirmed_leipzig_score
     pts_word = "1 point" if total_score == 1 else f"{total_score} points"
-    if total_score >= 4:
+    if result.diagnostic_category == "ESTABLISHED_HIGHLY_LIKELY":
         interpretation = (
-            f"Available criteria contribution: {pts_word}. "
+            f"Confirmed Leipzig score from assessed domains: {pts_word}. "
             "This contribution is separate from the machine-learning predicted probability. "
-            "In formal clinical practice guidelines, an official total Leipzig score of ≥ 4 indicates established Wilson Disease; "
+            "In formal EASL/AASLD clinical practice guidelines, an official total Leipzig score of ≥ 4 indicates established Wilson Disease; "
             "definitive evaluation requires complete clinical and laboratory confirmation by a hepatologist or neurologist."
         )
-    elif total_score == 3:
+    elif result.diagnostic_category == "PROBABLE":
         interpretation = (
-            f"Available criteria contribution: {pts_word}. "
+            f"Confirmed Leipzig score from assessed domains: {pts_word} "
+            f"(potential range [{result.possible_min_score}, {result.possible_max_score}] pending unassessed domains). "
             "This contribution is separate from the machine-learning predicted probability. "
-            "In formal guidelines, an official score of 3 indicates probable Wilson Disease. "
-            "Further specialist investigations (e.g. repeat urinary copper, ophthalmic slit-lamp exam, or liver biopsy) are indicated."
+            "In formal guidelines, a score of 2–3 indicates probable Wilson Disease. "
+            "Further specialist investigations (e.g., repeat urinary copper, ophthalmic slit-lamp exam, brain MRI, ACMG ATP7B sequencing, or liver biopsy) are indicated."
         )
     else:
         interpretation = (
-            f"Available criteria contribution: {pts_word}. "
+            f"Confirmed Leipzig score from assessed domains: {pts_word} "
+            f"(potential range [{result.possible_min_score}, {result.possible_max_score}] pending unassessed domains). "
             "This contribution is separate from the machine-learning predicted probability. "
-            "Only selected panel criteria were evaluated here. Clinical vigilance remains recommended if unexplained symptoms persist."
+            "Clinical vigilance remains recommended if unexplained symptoms persist or unassessed domains remain."
         )
 
     return {
         "criteria_list": criteria_list,
         "unassessed_list": unassessed_list,
         "total_score": total_score,
-        "interpretation": interpretation
+        "confirmed_leipzig_score": result.confirmed_leipzig_score,
+        "unassessed_domains": result.unassessed_domains,
+        "assessed_domains": result.assessed_domains,
+        "diagnostic_category": result.diagnostic_category,
+        "diagnostic_label": result.diagnostic_label,
+        "possible_min_score": result.possible_min_score,
+        "possible_max_score": result.possible_max_score,
+        "completeness_ratio": result.completeness_ratio,
+        "domain_breakdown": {k: v.model_dump(mode="json") for k, v in result.domain_breakdown.items()},
+        "warnings": result.warnings,
+        "thresholds_metadata": result.thresholds_metadata,
+        "interpretation": interpretation,
     }
 
 
@@ -637,7 +581,9 @@ def generate_physician_next_steps(pred: int, probability: float, patient_dict: D
     and patient-specific clinical findings.
     NEVER recommends chelation therapy for low-risk predictions.
     """
-    is_high_risk = (pred == 1) or (probability >= 0.5)
+    cfg = load_clinical_thresholds()
+    prob_cutoff = float(cfg["ml_risk_stratification"]["high_risk_probability_gte"])
+    is_high_risk = (pred == 1) or (probability >= prob_cutoff)
 
     if is_high_risk:
         steps = [

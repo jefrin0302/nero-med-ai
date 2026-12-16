@@ -44,8 +44,8 @@ def is_safe_redirect_url(target: Optional[str]) -> bool:
 
 
 
-# Inactivity timeout: 30 minutes (1800 seconds)
-IDLE_TIMEOUT_SECONDS = 1800
+# Inactivity timeout: 15 minutes (900 seconds) per HIPAA Security Rule
+IDLE_TIMEOUT_SECONDS = 900
 
 # Rate limiting: max 5 failed attempts per 15 minutes (900 seconds)
 RATE_LIMIT_WINDOW_SECONDS = 900
@@ -247,7 +247,7 @@ def init_auth_middleware(app):
                     username=session.get("username"),
                     user_id=session.get("user_id"),
                     ip_address=get_client_ip(),
-                    details="Session expired due to 30 minutes of inactivity",
+                    details="Session expired due to 15 minutes of inactivity",
                     db_path=db_path
                 )
                 session.clear()
@@ -266,7 +266,9 @@ def init_auth_middleware(app):
             return
 
         if request.method in ("POST", "PUT", "PATCH", "DELETE"):
-            # Exclude endpoints where external clients may post (none currently public)
+            # Exempt stateless HL7 CDS Hooks JSON API endpoints from HTML form CSRF checks
+            if request.path == "/cds-services" or request.path.startswith("/cds-services/"):
+                return
             # Accept token from form or header
             token = request.form.get("csrf_token") or request.headers.get("X-CSRFToken") or request.headers.get("X-CSRF-Token")
             

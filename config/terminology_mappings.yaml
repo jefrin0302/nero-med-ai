@@ -1,0 +1,376 @@
+# ==============================================================================
+# NeuroMed AI — Clinical Terminology & UCUM Unit Conversion Mappings
+# Phase 4 (US Healthcare Integration) — Step 4.1
+# ==============================================================================
+
+schema_version: "1.0.0"
+
+governance:
+  review_status: "PENDING_CLINICAL_SIGN_OFF"
+  reviewed_by: "PENDING_INFORMATICS_AND_CLINICAL_REVIEW"
+  guideline_reference:
+    - "USCDI v3 / HL7 FHIR R4 (4.0.1)"
+    - "LOINC 2.77 / SNOMED CT US Edition / RxNorm / UCUM"
+  effective_date: "2026-12-16"
+
+# ==============================================================================
+# 1. LOINC CODE MAPPINGS (MULTIPLE VALID VARIANTS PER ANALYTE)
+# ==============================================================================
+loinc_mappings:
+  ceruloplasmin_level:
+    codes: ["2064-4", "13965-9", "51487-7"]
+    display: "Ceruloplasmin [Mass/volume] in Serum or Plasma"
+    canonical_unit: "mg/dL"
+
+  copper_blood_serum:
+    codes: ["5631-7", "14672-0", "21232-4"]
+    display: "Copper [Mass/volume or Moles/volume] in Serum or Plasma"
+    canonical_unit: "ug/dL"
+
+  free_copper_blood_serum:
+    codes: ["48349-5", "74425-0"]
+    display: "Non-ceruloplasmin-bound (Free) Copper in Serum or Plasma"
+    canonical_unit: "ug/dL"
+
+  copper_urine:
+    codes: ["5633-3", "14673-8", "21233-2", "13483-3"]
+    display: "Copper [Mass/time or Moles/time] in 24 hour Urine"
+    canonical_unit: "ug/24h"
+
+  hepatic_copper_quantitative:
+    codes: ["17865-7", "5632-5", "48763-7"]
+    display: "Copper [Mass/mass or Moles/mass] in Liver tissue (Dry Weight)"
+    canonical_unit: "ug/g"
+
+  rhodanine_stain:
+    codes: ["48764-5", "10755-7"]
+    display: "Copper stain (Rhodanine) in Liver tissue"
+    value_type: "finding"
+
+  alt:
+    codes: ["1742-6", "1743-4", "1744-2"]
+    display: "Alanine aminotransferase [Enzymatic activity/volume] in Serum or Plasma"
+    canonical_unit: "U/L"
+
+  ast:
+    codes: ["1920-8", "30239-8"]
+    display: "Aspartate aminotransferase [Enzymatic activity/volume] in Serum or Plasma"
+    canonical_unit: "U/L"
+
+  total_bilirubin:
+    codes: ["1975-2", "42719-5"]
+    display: "Bilirubin.total [Mass/volume or Moles/volume] in Serum or Plasma"
+    canonical_unit: "mg/dL"
+
+  albumin:
+    codes: ["1751-7", "61151-7", "2862-1"]
+    display: "Albumin [Mass/volume] in Serum or Plasma"
+    canonical_unit: "g/dL"
+
+  alkaline_phosphatase_alp:
+    codes: ["6768-6"]
+    display: "Alkaline phosphatase [Enzymatic activity/volume] in Serum or Plasma"
+    canonical_unit: "U/L"
+
+  prothrombin_time_inr:
+    codes: ["6301-6", "34714-6", "5902-2"]
+    display: "INR in Platelet poor plasma by Coagulation assay"
+    canonical_unit: "ratio"
+
+  gamma_glutamyl_transferase_ggt:
+    codes: ["2324-2"]
+    display: "Gamma glutamyl transferase [Enzymatic activity/volume] in Serum or Plasma"
+    canonical_unit: "U/L"
+
+  wbc_count:
+    codes: ["6690-2", "26464-8"]
+    display: "Leukocytes [#/volume] in Blood"
+    canonical_unit: "10*3/uL"
+
+  anc:
+    codes: ["751-8", "26499-4", "753-4"]
+    display: "Neutrophils [#/volume] in Blood"
+    canonical_unit: "10*3/uL"
+
+  platelets:
+    codes: ["777-3", "26515-7"]
+    display: "Platelets [#/volume] in Blood"
+    canonical_unit: "10*3/uL"
+
+  hemoglobin:
+    codes: ["718-7", "20509-6"]
+    display: "Hemoglobin [Mass/volume] in Blood"
+    canonical_unit: "g/dL"
+
+  urine_protein_24h:
+    codes: ["2889-4", "21482-5"]
+    display: "Protein [Mass/time] in 24 hour Urine"
+    canonical_unit: "g/24h"
+
+  serum_zinc:
+    codes: ["5763-8", "14957-5"]
+    display: "Zinc [Mass/volume or Moles/volume] in Serum or Plasma"
+    canonical_unit: "ug/dL"
+
+  urinary_zinc_24h:
+    codes: ["5765-3", "14958-3"]
+    display: "Zinc [Mass/time] in 24 hour Urine"
+    canonical_unit: "mg/24h"
+
+  bmi:
+    codes: ["39156-5"]
+    display: "Body mass index (BMI) [Ratio]"
+    canonical_unit: "kg/m2"
+
+  kayser_fleischer_rings:
+    codes: ["92154-9", "32450-9"]
+    display: "Kayser-Fleischer ring finding on ocular examination"
+    value_type: "finding"
+
+  coombs_dat:
+    codes: ["1007-4", "1008-2"]
+    display: "Direct antiglobulin test (Coombs)"
+    value_type: "finding"
+
+  atp7b_genetics:
+    codes: ["48018-6", "69548-6", "55233-1", "93818-3"]
+    gene_identifiers: ["HGNC:779", "ATP7B"]
+    display: "ATP7B gene variant interpretation (ACMG/AMP)"
+    acmg_answer_codes:
+      LA6668-3: "P"
+      LA26332-9: "LP"
+      LA26333-7: "VUS"
+      LA26334-5: "LB"
+      LA6675-8: "B"
+
+# ==============================================================================
+# 2. SNOMED CT PHENOTYPE & CONDITION CODE MAPPINGS
+# ==============================================================================
+snomed_mappings:
+  wilson_disease: ["88518009"]
+  kayser_fleischer_rings: ["75148009"]
+  hepatic_encephalopathy: ["13920009"]
+  acute_liver_injury: ["59927004", "197270009", "235856003"]
+  coombs_negative_hemolytic_anemia: ["61261009", "418427004"]
+  hemolytic_anemia: ["61261009"]
+  family_history_wilson: ["430679000", "428575007"]
+  alcohol_use: ["160573003", "228273003", "15167005"]
+  psychiatric_symptoms: ["74732009"]
+  mood_disorder: ["35489007", "46206005"]
+  psychosis: ["69322001"]
+  behavioral_personality_change: ["191736004"]
+  cognitive_executive_decline: ["386806002"]
+  tremor: ["26079004"]
+  dystonia: ["15802004"]
+  parkinsonism: ["32798002"]
+  dysarthria_dysphagia: ["8011004", "40739000"]
+  ataxia: ["20262006"]
+  chorea: ["271700006"]
+  brain_mri_basal_ganglia: ["128596003", "419099009"]
+  severity_codes:
+    "255604002": "MILD"
+    "6736007": "MODERATE"
+    "24484000": "SEVERE"
+  specimen_quality:
+    hemolyzed_sample: ["118125008", "281270004", "HEM"]
+    lipemic_sample: ["281269000", "LIP"]
+    icteric_sample: ["281271000", "ICT"]
+
+# ==============================================================================
+# 3. RXNORM MEDICATION CODE MAPPINGS
+# ==============================================================================
+rxnorm_mappings:
+  D_PENICILLAMINE:
+    codes: ["7980", "203566", "198081", "312277"]
+    terms: ["penicillamine", "d-penicillamine", "cuprimine", "depen"]
+  TRIENTINE:
+    codes: ["38685", "336735", "2053151"]
+    terms: ["trientine", "syprine", "cuvrior"]
+  ZINC:
+    codes: ["11430", "11428", "105396", "313734"]
+    terms: ["zinc acetate", "galzin", "wilzin", "zinc sulfate", "zinc gluconate", "elemental zinc"]
+
+# ==============================================================================
+# 4. UCUM UNIT CONVERSION FACTORS -> CANONICAL US CONVENTIONAL UNITS
+# ==============================================================================
+ucum_conversions:
+  ceruloplasmin_level:
+    canonical_unit: "mg/dL"
+    factors:
+      "mg/dl": 1.0
+      "g/l": 100.0
+      "mg/l": 0.1
+      "ug/ml": 0.1
+      "mcg/ml": 0.1
+      "mg%": 1.0
+
+  copper_blood_serum:
+    canonical_unit: "ug/dL"
+    factors:
+      "ug/dl": 1.0
+      "mcg/dl": 1.0
+      "[mcg]/dl": 1.0
+      "umol/l": 6.3546
+      "mg/l": 100.0
+      "ug/l": 0.1
+      "mcg/l": 0.1
+
+  free_copper_blood_serum:
+    canonical_unit: "ug/dL"
+    factors:
+      "ug/dl": 1.0
+      "mcg/dl": 1.0
+      "[mcg]/dl": 1.0
+      "umol/l": 6.3546
+      "mg/l": 100.0
+      "ug/l": 0.1
+      "mcg/l": 0.1
+
+  copper_urine:
+    canonical_unit: "ug/24h"
+    factors:
+      "ug/24h": 1.0
+      "mcg/24h": 1.0
+      "ug/d": 1.0
+      "mcg/d": 1.0
+      "ug/(24.h)": 1.0
+      "umol/24h": 63.546
+      "umol/d": 63.546
+      "umol/(24.h)": 63.546
+      "mg/24h": 1000.0
+      "mg/d": 1000.0
+
+  hepatic_copper_quantitative:
+    canonical_unit: "ug/g"
+    factors:
+      "ug/g": 1.0
+      "mcg/g": 1.0
+      "ug/g{dry_wt}": 1.0
+      "mcg/g{dry_wt}": 1.0
+      "mg/kg": 1.0
+      "ppm": 1.0
+      "umol/g": 63.546
+      "umol/g{dry_wt}": 63.546
+      "mg/g": 1000.0
+
+  total_bilirubin:
+    canonical_unit: "mg/dL"
+    factors:
+      "mg/dl": 1.0
+      "umol/l": 0.058465855940130964  # exact 1 / 17.104
+
+  albumin:
+    canonical_unit: "g/dL"
+    factors:
+      "g/dl": 1.0
+      "g/l": 0.1
+      "mg/dl": 0.001
+
+  hemoglobin:
+    canonical_unit: "g/dL"
+    factors:
+      "g/dl": 1.0
+      "g/l": 0.1
+      "mmol/l": 1.6114
+
+  alt:
+    canonical_unit: "U/L"
+    factors:
+      "u/l": 1.0
+      "[iu]/l": 1.0
+      "iu/l": 1.0
+      "ukat/l": 60.0
+
+  ast:
+    canonical_unit: "U/L"
+    factors:
+      "u/l": 1.0
+      "[iu]/l": 1.0
+      "iu/l": 1.0
+      "ukat/L": 60.0
+      "ukat/l": 60.0
+
+  alkaline_phosphatase_alp:
+    canonical_unit: "U/L"
+    factors:
+      "u/l": 1.0
+      "[iu]/l": 1.0
+      "iu/l": 1.0
+      "ukat/l": 60.0
+
+  gamma_glutamyl_transferase_ggt:
+    canonical_unit: "U/L"
+    factors:
+      "u/l": 1.0
+      "[iu]/l": 1.0
+      "iu/l": 1.0
+      "ukat/l": 60.0
+
+  prothrombin_time_inr:
+    canonical_unit: "ratio"
+    factors:
+      "ratio": 1.0
+      "{inr}": 1.0
+      "1": 1.0
+      "": 1.0
+
+  wbc_count:
+    canonical_unit: "10*3/uL"
+    factors:
+      "10*3/ul": 1.0
+      "10*9/l": 1.0
+      "k/ul": 1.0
+      "/ul": 0.001
+      "/mm3": 0.001
+      "10*6/ml": 1.0
+
+  anc:
+    canonical_unit: "10*3/uL"
+    factors:
+      "10*3/ul": 1.0
+      "10*9/l": 1.0
+      "k/ul": 1.0
+      "/ul": 0.001
+      "/mm3": 0.001
+
+  platelets:
+    canonical_unit: "10*3/uL"
+    factors:
+      "10*3/ul": 1.0
+      "10*9/l": 1.0
+      "k/ul": 1.0
+      "/ul": 0.001
+      "/mm3": 0.001
+
+  urine_protein_24h:
+    canonical_unit: "g/24h"
+    factors:
+      "g/24h": 1.0
+      "g/d": 1.0
+      "g/(24.h)": 1.0
+      "mg/24h": 0.001
+      "mg/d": 0.001
+      "mg/(24.h)": 0.001
+
+  serum_zinc:
+    canonical_unit: "ug/dL"
+    factors:
+      "ug/dl": 1.0
+      "mcg/dl": 1.0
+      "umol/l": 6.538
+      "mg/l": 100.0
+
+  urinary_zinc_24h:
+    canonical_unit: "mg/24h"
+    factors:
+      "mg/24h": 1.0
+      "mg/d": 1.0
+      "ug/24h": 0.001
+      "mcg/24h": 0.001
+      "umol/24h": 0.06538
+
+  bmi:
+    canonical_unit: "kg/m2"
+    factors:
+      "kg/m2": 1.0
+      "kg/m^2": 1.0

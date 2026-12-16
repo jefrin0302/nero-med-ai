@@ -1,0 +1,504 @@
+# ==============================================================================
+# NeuroMed AI — Externalized Clinical Thresholds & Reference Ranges
+# Phase 1 (Clinical Completeness) — Step 1.1
+#
+# Governance Policy:
+#   All clinical diagnostic cutoffs, reference boundaries, and scoring points
+#   are externalized here to prevent hardcoded drift across modules.
+#   Values are grounded in EASL-ERN 2025 & AASLD 2022/2023 guidelines and
+#   require formal specialist clinician sign-off prior to US clinical deployment.
+# ==============================================================================
+
+schema_version: "1.0.0"
+
+governance:
+  review_status: "PENDING_CLINICAL_SIGN_OFF"
+  reviewed_by:
+    clinician_name: "PENDING_SPECIALIST_REVIEW"
+    credentials: null
+    specialty: "Hepatology / Neurology / Medical Genetics"
+    institution: null
+    sign_off_date: null
+  guideline_reference:
+    - "EASL-ERN Clinical Practice Guidelines on Wilson's disease (J Hepatol. 2025;82(4):690-728, Table 6)"
+    - "AASLD 2022 Practice Guidance on Wilson Disease (Hepatology. 2023;77(4):1428-1455, Table 7)"
+    - "Ferenci P et al. Leipzig Consensus Score (Liver Int. 2003;23(3):139-142)"
+    - "ACMG/AMP Standards and Guidelines for Sequence Variant Interpretation (Genet Med. 2015;17(5):405-424)"
+  effective_date: "2026-12-16"
+
+# ==============================================================================
+# 1. COMPLETE 7-DOMAIN LEIPZIG SCORING RULES
+# ==============================================================================
+leipzig_scoring:
+  metadata:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025 Table 6; AASLD 2022/2023 Table 7; Ferenci 2003"
+    effective_date: "2026-12-16"
+
+  interpretation_tiers:
+    established_min_score: 4
+    probable_min_score: 2
+    probable_max_score: 3
+    unlikely_max_score: 1
+    labels:
+      ESTABLISHED_HIGHLY_LIKELY: "Diagnosis of Wilson disease established / highly likely (Score >= 4)"
+      PROBABLE: "Diagnosis of Wilson disease probable; further investigations indicated (Score 2-3)"
+      UNLIKELY: "Diagnosis of Wilson disease unlikely based on currently assessed domains (Score <= 1)"
+
+  domains:
+    kayser_fleischer_rings:
+      domain_id: "kayser_fleischer_rings"
+      display_name: "Kayser-Fleischer (KF) Rings (Slit-Lamp Examination)"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6; AASLD 2022 Table 7"
+      effective_date: "2026-12-16"
+      present_points: 2
+      absent_points: 0
+      unassessed_points: 0
+      max_possible_points: 2
+      min_possible_points: 0
+      exam_methods: ["SLIT_LAMP", "BEDSIDE", "UNSPECIFIED"]
+      slit_lamp_recommended_if_absent_without_slit_lamp: true
+
+    neuropsychiatric_or_mri:
+      domain_id: "neuropsychiatric_or_mri"
+      display_name: "Neuropsychiatric Symptoms Suggestive of WD (or Typical Brain MRI)"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6 (p. 696); AASLD 2022 Table 7 (footnote a)"
+      effective_date: "2026-12-16"
+      present_points: 2
+      absent_points: 0
+      unassessed_points: 0
+      max_possible_points: 2
+      min_possible_points: 0
+      require_specialist_confirmation: true
+      notes: "Raw intake Neuro/Psych screening scores alone do not award Leipzig points without formal neurological exam or T2/FLAIR/SWI brain MRI confirmation."
+
+    coombs_negative_hemolytic_anemia:
+      domain_id: "coombs_negative_hemolytic_anemia"
+      display_name: "Coombs-Negative (Non-Immune) Hemolytic Anemia"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6; AASLD 2022 Table 7"
+      effective_date: "2026-12-16"
+      present_points: 1
+      absent_points: 0
+      unassessed_points: 0
+      max_possible_points: 1
+      min_possible_points: 0
+      requires_negative_dat: true
+      requires_elevated_serum_copper: false
+      elevated_serum_copper_supporting_note: true
+      high_serum_copper_cutoff_ug_dl: 140.0
+      notes: "Award +1 whenever Coombs-negative hemolytic anemia is PRESENT; total serum copper can remain normal/low when ceruloplasmin is very low, so elevated serum/free copper is treated as a supporting clinical note rather than a hard gate."
+
+    urinary_copper_24h:
+      domain_id: "urinary_copper_24h"
+      display_name: "24-Hour Urinary Copper Excretion (in absence of acute hepatitis)"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6 & p. 698; AASLD 2022 Table 7 (footnotes b, c)"
+      effective_date: "2026-12-16"
+      unit: "ug/24h"
+      si_unit: "umol/24h"
+      uln_ug_24h: 40.0
+      adult_high_specificity_gt_ug_24h: 100.0
+      pediatric_2x_uln_gt_ug_24h: 80.0
+      default_scoring_mode: "adult_standard"  # Options: adult_standard (>100 for +2) | modified_2x_uln (>80 for +2)
+      severe_transaminitis_gt_u_l: 200.0
+      d_penicillamine_challenge:
+        enabled: true
+        dose_regimen: "2 x 500 mg oral D-penicillamine during 24h urine collection"
+        easl_5x_uln_gt_ug_24h: 200.0
+        aasld_challenge_gt_ug_24h: 500.0
+        original_ferenci_gt_ug_24h: 1600.0
+        default_cutoff_gt_ug_24h: 200.0
+        points: 2
+        validated_primarily_in_pediatric_cohorts: true
+        pediatric_validation_warning: "D-penicillamine challenge (+2 at >5x ULN) was validated primarily in pediatric cohorts and has lower specificity in adults or mild/asymptomatic liver disease."
+      normal_points: 0
+      intermediate_points: 1
+      marked_elevation_points: 2
+      unassessed_points: 0
+      max_possible_points: 2
+      min_possible_points: 0
+
+    hepatic_copper:
+      domain_id: "hepatic_copper"
+      display_name: "Hepatic Parenchymal Copper Quantification (or Rhodanine Stain Fallback)"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6 & pp. 699-700; AASLD 2022 Table 7 (footnote d)"
+      effective_date: "2026-12-16"
+      quantitative:
+        unit: "ug/g_dry_weight"
+        uln_ug_g: 50.0
+        marked_elevation_gt_ug_g: 250.0   # > 5x ULN
+        normal_lt_uln_points: -1          # < 50 ug/g dry weight
+        intermediate_points: 1            # 50 - 250 ug/g dry weight (1-5x ULN)
+        marked_elevation_points: 2        # > 250 ug/g dry weight (> 5x ULN)
+        unassessed_points: 0
+      rhodanine_stain:
+        only_if_quantitative_unassessed: true
+        present_points: 1
+        absent_points: 0
+        unassessed_points: 0
+      max_possible_points: 2
+      min_possible_points: -1
+
+    serum_ceruloplasmin:
+      domain_id: "serum_ceruloplasmin"
+      display_name: "Serum Ceruloplasmin (Nephelometric / Immunologic Assay)"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6; AASLD 2022 Table 7 (footnote e)"
+      effective_date: "2026-12-16"
+      unit: "mg/dL"
+      si_unit: "g/L"
+      lln_mg_dl: 20.0                     # 0.20 g/L
+      severe_low_lt_mg_dl: 10.0           # < 0.10 g/L
+      normal_points: 0
+      moderate_low_points: 1              # 10.0 - 19.9 mg/dL
+      severe_low_points: 2                # < 10.0 mg/dL
+      unassessed_points: 0
+      max_possible_points: 2
+      min_possible_points: 0
+
+    atp7b_genetics:
+      domain_id: "atp7b_genetics"
+      display_name: "ATP7B Molecular Genetic Mutation Analysis (ACMG/AMP Tiered)"
+      reviewed_by: "PENDING_SPECIALIST_REVIEW"
+      guideline_reference: "EASL-ERN 2025 Table 6 & p. 700; AASLD 2022 Table 7; ACMG/AMP 2015"
+      effective_date: "2026-12-16"
+      acmg_tiers:
+        P:
+          label: "Pathogenic"
+          qualifies_disease_causing: true
+        LP:
+          label: "Likely Pathogenic"
+          qualifies_disease_causing: true
+        VUS:
+          label: "Variant of Uncertain Significance"
+          qualifies_disease_causing: false
+          clinical_warning: "EASL 2025: VUS must not be used in clinical decision-making to establish WD diagnosis."
+        LB:
+          label: "Likely Benign"
+          qualifies_disease_causing: false
+        B:
+          label: "Benign"
+          qualifies_disease_causing: false
+      points_by_qualifying_allele_count:
+        0: 0
+        1: 1
+        2: 4
+      legacy_binary_unverified_positive_points: 1
+      unassessed_points: 0
+      max_possible_points: 4
+      min_possible_points: 0
+
+# ==============================================================================
+# 2. BIOCHEMICAL & CLINICAL REFERENCE RANGES (UNIFIED SINGLE SOURCE OF TRUTH)
+# ==============================================================================
+reference_ranges:
+  metadata:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025; AASLD 2022/2023; US Standard Clinical Chemistry Reference Intervals"
+    effective_date: "2026-12-16"
+
+  bmi:
+    label: "Body Mass Index (BMI)"
+    unit: "kg/m^2"
+    underweight_lt: 18.5
+    normal_min: 18.5
+    normal_max: 24.9
+    overweight_min: 25.0
+    overweight_max: 29.9
+    obese_gte: 30.0
+    physiological_bounds: [10.0, 65.0]
+
+  ceruloplasmin:
+    label: "Serum Ceruloplasmin"
+    unit: "mg/dL"
+    normal_min: 20.0
+    normal_max: 40.0
+    borderline_low_min: 10.0
+    severe_low_lt: 10.0
+    physiological_bounds: [0.0, 200.0]
+
+  total_serum_copper:
+    label: "Total Serum Copper"
+    unit: "ug/dL"
+    normal_min: 70.0
+    normal_max: 140.0
+    elevated_gt: 140.0
+    low_lt: 70.0
+    physiological_bounds: [0.0, 500.0]
+
+  free_serum_copper:
+    label: "Free (Non-Ceruloplasmin-Bound) Serum Copper"
+    unit: "ug/dL"
+    normal_min: 5.0
+    normal_max: 15.0
+    elevated_gt: 15.0
+    diagnostic_suspicion_gt: 25.0
+    physiological_bounds: [0.0, 200.0]
+
+  urinary_copper_24h:
+    label: "24h Urinary Copper Excretion"
+    unit: "ug/24h"
+    normal_lt: 40.0
+    intermediate_min: 40.0
+    intermediate_max: 100.0
+    marked_gt: 100.0
+    physiological_bounds: [0.0, 2000.0]
+
+  hepatic_copper_quantitative:
+    label: "Quantitative Hepatic Parenchymal Copper (Dry Weight)"
+    unit: "ug/g"
+    normal_lt: 50.0
+    intermediate_min: 50.0
+    intermediate_max: 250.0
+    diagnostic_gt: 250.0
+    physiological_bounds: [0.0, 5000.0]
+
+  alt:
+    label: "Alanine Aminotransferase (ALT)"
+    unit: "U/L"
+    normal_min: 7.0
+    normal_max: 40.0
+    extended_lab_uln: 56.0
+    physiological_bounds: [0.0, 5000.0]
+
+  ast:
+    label: "Aspartate Aminotransferase (AST)"
+    unit: "U/L"
+    normal_min: 10.0
+    normal_max: 40.0
+    physiological_bounds: [0.0, 5000.0]
+
+  total_bilirubin:
+    label: "Total Bilirubin"
+    unit: "mg/dL"
+    normal_min: 0.2
+    normal_max: 1.2
+    physiological_bounds: [0.0, 50.0]
+
+  albumin:
+    label: "Serum Albumin"
+    unit: "g/dL"
+    normal_min: 3.5
+    normal_max: 5.0
+    physiological_bounds: [0.5, 8.0]
+
+  alkaline_phosphatase_alp:
+    label: "Alkaline Phosphatase (ALP)"
+    unit: "U/L"
+    normal_min: 40.0
+    normal_max: 130.0
+    extended_lab_uln: 147.0
+    physiological_bounds: [0.0, 1500.0]
+
+  prothrombin_time_inr:
+    label: "Prothrombin Time / INR"
+    unit: "ratio"
+    normal_min: 0.8
+    normal_max: 1.2
+    strict_normal_max: 1.1
+    physiological_bounds: [0.5, 10.0]
+
+  gamma_glutamyl_transferase_ggt:
+    label: "Gamma-Glutamyl Transferase (GGT)"
+    unit: "U/L"
+    normal_min: 9.0
+    normal_max: 50.0
+    physiological_bounds: [0.0, 1500.0]
+
+  neurological_symptoms_score:
+    label: "Neurological Symptoms Screening Score"
+    unit: "score"
+    scale_min: 0.0
+    scale_max: 15.0
+    intake_validation_bounds: [-10.0, 30.0]
+
+  cognitive_function_score:
+    label: "Cognitive Function Score"
+    unit: "score"
+    scale_min: 30.0
+    scale_max: 100.0
+    physiological_bounds: [30.0, 100.0]
+
+  age:
+    label: "Patient Age"
+    unit: "years"
+    physiological_bounds: [1.0, 120.0]
+
+# ==============================================================================
+# 3. SECONDARY DIAGNOSTIC & ACUTE LIVER FAILURE (ALF) SCREENING CUTOFFS
+# ==============================================================================
+secondary_diagnostic_markers:
+  metadata:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025 pp. 696-698; AASLD 2022 Table 8"
+    effective_date: "2026-12-16"
+
+  relative_exchangeable_copper_rec:
+    diagnostic_wd_gt_percent: 18.5
+    family_carrier_discrimination_percent: 15.0
+    extrahepatic_severity_ex_cu_gt_umol_l: 2.08
+
+  acute_liver_failure_ratios:
+    ast_to_alt_ratio_gt: 2.2
+    alp_to_total_bilirubin_ratio_lt: 4.0
+    new_wilson_index_transplant_gte: 11
+
+# ==============================================================================
+# 4. ML RISK STRATIFICATION BOUNDARY (NON-DIAGNOSTIC STATISTICAL RISK)
+# ==============================================================================
+ml_risk_stratification:
+  metadata:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "NeuroMed AI Internal Calibrated Ensemble Policy (v4.0.0-robust-stacking)"
+    effective_date: "2026-12-16"
+  high_risk_probability_gte: 0.50
+
+# ==============================================================================
+# 5. PHASE 2 CLINICAL SAFETY, ALF, NEUROLOGY & TREATMENT MONITORING
+# ==============================================================================
+clinical_safety:
+  metadata:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025 pp. 698, 705-712 (Tables 9, 10); AASLD 2022/2023 (Table 8, pp. E63-E78); Dhawan 2005; Korman 2008"
+    effective_date: "2026-12-16"
+
+  alf_criteria:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025 p. 698; AASLD 2022 ALF Guidance"
+    effective_date: "2026-12-16"
+    coagulopathy_inr_gte: 1.5
+    require_encephalopathy_or_ali: true
+    override_low_ml_probability: true
+
+  korman_ratios:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "Korman JD et al. Hepatology 2008;48:1167-1174; EASL-ERN 2025 p. 698"
+    effective_date: "2026-12-16"
+    alp_to_total_bilirubin_lt: 4.0
+    ast_to_alt_gt: 2.2
+    min_total_bilirubin_for_alp_tb_gt: 1.2
+    min_alt_for_ast_alt_gt: 0.0
+
+  new_wilson_index:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "Dhawan A et al. Liver Transpl 2005;11:441-448; AASLD 2022 Table 8; EASL-ERN 2025 Table 9"
+    effective_date: "2026-12-16"
+    max_score: 20
+    urgent_transplant_gte: 11
+    breakpoint_monitor_gte: 9
+    # Ordered descending by threshold/points for continuous float evaluation
+    parameters:
+      total_bilirubin_mg_dl:
+        unit: "mg/dL"
+        brackets:
+          - { min_inclusive: 0.0, max_exclusive: 5.9, points: 0 }
+          - { min_inclusive: 5.9, max_exclusive: 8.8, points: 1 }
+          - { min_inclusive: 8.8, max_exclusive: 11.8, points: 2 }
+          - { min_inclusive: 11.8, max_exclusive: 17.500001, points: 3 }
+          - { min_inclusive: 17.500001, max_exclusive: null, points: 4 }
+      inr:
+        unit: "ratio"
+        brackets:
+          - { min_inclusive: 0.0, max_exclusive: 1.3, points: 0 }
+          - { min_inclusive: 1.3, max_exclusive: 1.7, points: 1 }
+          - { min_inclusive: 1.7, max_exclusive: 2.0, points: 2 }
+          - { min_inclusive: 2.0, max_exclusive: 2.5, points: 3 }
+          - { min_inclusive: 2.5, max_exclusive: null, points: 4 }
+      ast_u_l:
+        unit: "U/L"
+        brackets:
+          - { min_inclusive: 0.0, max_exclusive: 101.0, points: 0 }
+          - { min_inclusive: 101.0, max_exclusive: 151.0, points: 1 }
+          - { min_inclusive: 151.0, max_exclusive: 201.0, points: 2 }
+          - { min_inclusive: 201.0, max_exclusive: 301.0, points: 3 }
+          - { min_inclusive: 301.0, max_exclusive: null, points: 4 }
+      wbc_10e9_l:
+        unit: "10^9/L"
+        brackets:
+          - { min_inclusive: 0.0, max_exclusive: 6.8, points: 0 }
+          - { min_inclusive: 6.8, max_exclusive: 8.4, points: 1 }
+          - { min_inclusive: 8.4, max_exclusive: 10.4, points: 2 }
+          - { min_inclusive: 10.4, max_exclusive: 15.4, points: 3 }
+          - { min_inclusive: 15.4, max_exclusive: null, points: 4 }
+      albumin_g_dl:
+        unit: "g/dL"
+        brackets:
+          - { min_inclusive: 4.5, max_exclusive: null, points: 0 }
+          - { min_inclusive: 3.4, max_exclusive: 4.5, points: 1 }
+          - { min_inclusive: 2.5, max_exclusive: 3.4, points: 2 }
+          - { min_inclusive: 2.1, max_exclusive: 2.5, points: 3 }
+          - { min_inclusive: 0.0, max_exclusive: 2.1, points: 4 }
+
+  neurological_safety:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025 pp. 705-707; AASLD 2022 p. E78"
+    effective_date: "2026-12-16"
+    high_risk_worsening_agents: ["D_PENICILLAMINE", "DUAL_CHELATOR_ZINC"]
+    moderate_risk_worsening_agents: ["TRIENTINE"]
+    critical_motor_subtypes: ["dystonia", "dysarthria_dysphagia"]
+
+  treatment_monitoring:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "EASL-ERN 2025 Table 10 (p. 712); AASLD 2022 pp. E63-E72"
+    effective_date: "2026-12-16"
+    ncc:
+      ceruloplasmin_copper_factor: 3.15
+      unit: "ug/dL"
+      over_depletion_lt: 5.0
+      target_min: 5.0
+      target_max: 15.0
+      undertreatment_warning_gt: 15.0
+      undertreatment_high_gt: 25.0
+    urinary_copper_targets_ug_24h:
+      D_PENICILLAMINE:
+        target_min: 200.0
+        target_max: 500.0
+        over_depletion_lt: 100.0
+        low_output_lt: 200.0
+        undertreatment_gt: 500.0
+      TRIENTINE:
+        target_min: 150.0
+        target_max: 500.0
+        over_depletion_lt: 100.0
+        low_output_lt: 150.0
+        undertreatment_gt: 500.0
+      ZINC:
+        target_min: 30.0
+        target_max: 75.0
+        over_depletion_lt: 30.0
+        undertreatment_gt: 75.0
+        aasld_undertreatment_gt: 100.0
+      DUAL_CHELATOR_ZINC:
+        target_min: 150.0
+        target_max: 500.0
+        over_depletion_lt: 100.0
+        low_output_lt: 150.0
+        undertreatment_gt: 500.0
+    zinc_monitoring:
+      serum_zinc_adequate_gt_ug_dl: 125.0
+      urinary_zinc_adequate_gt_mg_24h: 2.0
+    toxicity_thresholds:
+      wbc_leukopenia_lt_10e9_l: 3.5
+      wbc_critical_lt_10e9_l: 2.5
+      anc_neutropenia_lt_10e9_l: 1.5
+      anc_critical_lt_10e9_l: 1.0
+      platelets_thrombocytopenia_lt_10e9_l: 100.0
+      platelets_critical_lt_10e9_l: 50.0
+      hemoglobin_anemia_lt_g_dl: 10.0
+      urine_protein_24h_warning_gt_g_24h: 0.3
+      urine_protein_24h_critical_gt_g_24h: 1.0
+
+  specimen_quality:
+    reviewed_by: "PENDING_SPECIALIST_REVIEW"
+    guideline_reference: "CLSI Pre-Analytical Trace Element & Chemistry Guidelines; EASL-ERN 2025"
+    effective_date: "2026-12-16"
+    flags:
+      - "hemolyzed_sample"
+      - "lipemic_sample"
+      - "icteric_sample"
+      - "non_trace_element_free_tube"
+      - "incomplete_24h_urine_collection"

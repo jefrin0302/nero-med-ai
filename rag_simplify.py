@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from flask import Blueprint, jsonify, request
 
 from auth_middleware import roles_required
+from document_analyzer.rag_service import normalize_clinical_symbols
 
 logger = logging.getLogger("wilson_rag_simplify")
 
@@ -25,6 +26,8 @@ SIMPLIFY_SYSTEM_PROMPT = (
     "Keep the exact same meaning, facts, and numbers. "
     "Do NOT introduce any new information, external medical advice, or assumptions not present in the original text. "
     "Do NOT omit critical clinical caveats, contraindications, or numerical values. "
+    "Preserve all inline page or source citations (such as [Page 6] or [filename, p. 6]) on every simplified sentence or bullet derived from that source. "
+    "Use plain Unicode symbols (such as ≥, ≤, ±, ≈, ×, μ) and NEVER use LaTeX or $...$ math delimiters. "
     "Use short sentences or bullet points."
 )
 
@@ -77,41 +80,62 @@ class ResponseSimplifierService:
     @staticmethod
     def _deterministic_simplify(original_answer: str) -> str:
         """
-        Offline fallback that shortens/formats the original text into plain bullet points
-        without adding any external words, facts, or assumptions.
+        Offline fallback that shortens/formats the original text into concise bullet points
+        while preserving clinical numbers, section nesting, and inline page citations.
         """
-        text = (original_answer or "").strip()
+        text = normalize_clinical_symbols((original_answer or "").strip())
         if not text:
             return ""
 
-        # Strip bracketed source tags only if redundant while preserving core sentences
-        lines = [ln.strip() for ln in re.split(r"\n+", text) if ln.strip()]
-        sentences: List[str] = []
-        for ln in lines:
-            cleaned_ln = re.sub(r"^[-•*]\s*", "", ln)
-            # Split long paragraphs into individual sentences without breaking decimals
+        citation_tag_re = re.compile(r"(\[(?:Page\s+\d+|[^\]]*?p\.\s*\d+)[^\]]*\])", re.IGNORECASE)
+        lines = [ln.rstrip() for ln in re.split(r"\n+", text) if ln.strip()]
+        bullets: List[str] = []
+        seen = set()
+
+        for raw_ln in lines:
+            leading_spaces = len(raw_ln) - len(raw_ln.lstrip(" "))
+            indent_prefix = "  " if leading_spaces >= 2 else ""
+            cleaned_ln = re.sub(r"^[-•*]\s*", "", raw_ln.strip())
+            if not cleaned_ln:
+                continue
+
+            # Keep section headings (e.g. **Diagnosis:**) intact on their own line
+            if cleaned_ln.endswith(":") and len(cleaned_ln) <= 80:
+                norm = cleaned_ln.lower()
+                if norm not in seen:
+                    seen.add(norm)
+                    bullets.append(f"{indent_prefix}- {cleaned_ln}")
+                continue
+
+            # Capture trailing citation on the line so split sentences keep provenance
+            trailing_cit_match = re.search(
+                r"\s*(\[(?:Page\s+\d+|[^\]]*?p\.\s*\d+)[^\]]*\])\.?\s*$",
+                cleaned_ln,
+                flags=re.IGNORECASE,
+            )
+            line_citation = trailing_cit_match.group(1) if trailing_cit_match else ""
+
             parts = re.split(r"(?<!\d)(?<=[.!?])\s+(?=[A-Z0-9\[(])", cleaned_ln)
             for p in parts:
                 p_clean = p.strip()
-                if p_clean:
-                    sentences.append(p_clean)
-
-        if not sentences:
-            return text
-
-        # Keep concise bullets, preserving any sentence with numbers, caveats, or key clinical actions
-        bullets: List[str] = []
-        seen = set()
-        for sent in sentences:
-            norm = sent.lower()
-            if norm in seen:
-                continue
-            seen.add(norm)
-            bullets.append(f"- {sent}")
-            if len(bullets) >= 6:
+                if not p_clean:
+                    continue
+                if line_citation and not citation_tag_re.search(p_clean):
+                    if p_clean.endswith("."):
+                        p_clean = f"{p_clean[:-1]} {line_citation}."
+                    else:
+                        p_clean = f"{p_clean} {line_citation}"
+                norm = p_clean.lower()
+                if norm in seen:
+                    continue
+                seen.add(norm)
+                bullets.append(f"{indent_prefix}- {p_clean}")
+                if len(bullets) >= 12:
+                    break
+            if len(bullets) >= 12:
                 break
 
-        return "\n".join(bullets)
+        return "\n".join(bullets) if bullets else text
 
     def simplify(
         self,
@@ -160,7 +184,7 @@ class ResponseSimplifierService:
 
                 cfg = types.GenerateContentConfig(
                     system_instruction=SIMPLIFY_SYSTEM_PROMPT,
-                    max_output_tokens=600,
+                    max_output_tokens=900,
                     temperature=0.1,
                 )
                 resp = self._gemini_client.models.generate_content(
@@ -170,7 +194,7 @@ class ResponseSimplifierService:
                 )
                 simplified = (getattr(resp, "text", None) or "").strip()
                 if simplified:
-                    return simplified, f"gemini:{self._gemini_model}"
+                    return normalize_clinical_symbols(simplified), f"gemini:{self._gemini_model}"
             except Exception as exc:
                 logger.warning("Gemini simplification failed: %s", exc)
 
@@ -184,7 +208,7 @@ class ResponseSimplifierService:
                 ])
                 simplified = (getattr(resp, "content", None) or str(resp) or "").strip()
                 if simplified:
-                    return simplified, "openai:gpt-4o-mini"
+                    return normalize_clinical_symbols(simplified), "openai:gpt-4o-mini"
             except Exception as exc:
                 logger.warning("OpenAI simplification failed: %s", exc)
 

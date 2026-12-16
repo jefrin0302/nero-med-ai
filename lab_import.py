@@ -19,6 +19,8 @@ import json
 import re
 from typing import Dict, Any, Tuple, Optional, List
 
+from clinical_schema import load_clinical_thresholds
+
 try:
     import pypdf
 except ImportError:
@@ -306,23 +308,29 @@ def validate_and_coerce_field(canonical_name: str, raw_value: Any) -> Tuple[Opti
             return "True", None
         return None, f"Expected Yes/No or True/False, got '{raw_value}'"
 
-    # Continuous Numerical Fields with Boundaries
+    # Continuous Numerical Fields with Boundaries loaded from config/clinical_thresholds.yaml
+    ranges = load_clinical_thresholds()["reference_ranges"]
+
+    def _bounds_entry(cfg_key: str, unit_label: str, bounds_key: str = "physiological_bounds") -> Tuple[float, float, str]:
+        b_min, b_max = ranges[cfg_key][bounds_key]
+        return float(b_min), float(b_max), f"{unit_label} ({b_min:g}–{b_max:g})"
+
     bounds = {
-        "Age": (1.0, 120.0, "years (1–120)"),
-        "BMI": (10.0, 65.0, "kg/m² (10–65)"),
-        "Cognitive Function Score": (30.0, 100.0, "scale (30–100)"),
-        "Ceruloplasmin Level": (0.0, 200.0, "mg/dL (0–200)"),
-        "Copper in Blood Serum": (0.0, 500.0, "µg/dL (0–500)"),
-        "Free Copper in Blood Serum": (0.0, 200.0, "µg/dL (0–200)"),
-        "Copper in Urine": (0.0, 1000.0, "µg/24h (0–1000)"),
-        "ALT": (0.0, 2000.0, "U/L (0–2000)"),
-        "AST": (0.0, 2000.0, "U/L (0–2000)"),
-        "Total Bilirubin": (0.0, 50.0, "mg/dL (0–50)"),
-        "Albumin": (0.5, 8.0, "g/dL (0.5–8.0)"),
-        "Alkaline Phosphatase (ALP)": (0.0, 1500.0, "U/L (0–1500)"),
-        "Prothrombin Time / INR": (0.5, 10.0, "INR (0.5–10)"),
-        "Gamma-Glutamyl Transferase (GGT)": (0.0, 1500.0, "U/L (0–1500)"),
-        "Neurological Symptoms Score": (-10.0, 30.0, "score (-10–30)")
+        "Age": _bounds_entry("age", "years"),
+        "BMI": _bounds_entry("bmi", "kg/m²"),
+        "Cognitive Function Score": _bounds_entry("cognitive_function_score", "scale"),
+        "Ceruloplasmin Level": _bounds_entry("ceruloplasmin", "mg/dL"),
+        "Copper in Blood Serum": _bounds_entry("total_serum_copper", "µg/dL"),
+        "Free Copper in Blood Serum": _bounds_entry("free_serum_copper", "µg/dL"),
+        "Copper in Urine": _bounds_entry("urinary_copper_24h", "µg/24h"),
+        "ALT": _bounds_entry("alt", "U/L"),
+        "AST": _bounds_entry("ast", "U/L"),
+        "Total Bilirubin": _bounds_entry("total_bilirubin", "mg/dL"),
+        "Albumin": _bounds_entry("albumin", "g/dL"),
+        "Alkaline Phosphatase (ALP)": _bounds_entry("alkaline_phosphatase_alp", "U/L"),
+        "Prothrombin Time / INR": _bounds_entry("prothrombin_time_inr", "INR"),
+        "Gamma-Glutamyl Transferase (GGT)": _bounds_entry("gamma_glutamyl_transferase_ggt", "U/L"),
+        "Neurological Symptoms Score": _bounds_entry("neurological_symptoms_score", "score", bounds_key="intake_validation_bounds"),
     }
 
     if canonical_name in bounds:

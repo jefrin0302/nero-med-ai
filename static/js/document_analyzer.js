@@ -47,33 +47,82 @@
       .replace(/'/g, '&#39;');
   }
 
+  function normalizeClinicalSymbols(escapedText) {
+    let out = String(escapedText || '');
+    out = out.replace(/\\geq?(?![a-zA-Z])/g, '≥');
+    out = out.replace(/\\leq?(?![a-zA-Z])/g, '≤');
+    out = out.replace(/\\pm(?![a-zA-Z])/g, '±');
+    out = out.replace(/\\approx(?![a-zA-Z])/g, '≈');
+    out = out.replace(/\\times(?![a-zA-Z])/g, '×');
+    out = out.replace(/\\mu(?![a-zA-Z])/g, 'μ');
+    out = out.replace(/\\%/g, '%');
+    out = out.replace(/\\(?:text|mathrm|mathbf)\{([^{}]+)\}/g, '$1');
+    out = out.replace(/\\[,;: ]/g, ' ');
+    // Unwrap inline $...$ spans containing clinical/comparison symbols while preserving $50 currency
+    out = out.replace(/\$([^$\n]*(?:[≥≤±≈×μ%]|&lt;|&gt;)[^$\n]*)\$/g, (_, inner) =>
+      inner.trim().replace(/[ \t]{2,}/g, ' ')
+    );
+    return out;
+  }
+
   function formatAnswerHtml(text) {
-    const escaped = escapeHtml(text);
+    const escaped = normalizeClinicalSymbols(escapeHtml(text));
     const lines = escaped.split('\n');
     let html = '';
-    let inList = false;
+    const listStack = []; // Array of { indent, liOpen }
+
+    function closeListLevel() {
+      const top = listStack.pop();
+      if (!top) return;
+      if (top.liOpen) html += '</li>';
+      html += '</ul>';
+    }
+
+    function closeAllLists() {
+      while (listStack.length > 0) {
+        closeListLevel();
+      }
+    }
 
     for (const rawLine of lines) {
-      const line = rawLine.trim();
+      const expanded = rawLine.replace(/\t/g, '  ');
+      const indentMatch = expanded.match(/^(\s*)/);
+      const indent = indentMatch ? indentMatch[1].length : 0;
+      const line = expanded.trim();
       const formattedLine = line.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+      const bulletMatch = formattedLine.match(/^(?:-|•|\*)\s+(.*)$/);
 
-      if (formattedLine.startsWith('- ') || formattedLine.startsWith('• ') || formattedLine.startsWith('* ')) {
-        if (!inList) {
-          html += '<ul>';
-          inList = true;
+      if (bulletMatch) {
+        const itemContent = bulletMatch[1];
+        if (listStack.length === 0) {
+          html += '<ul style="margin: 6px 0 8px 18px; padding-left: 16px;">';
+          listStack.push({ indent, liOpen: false });
+        } else if (indent > listStack[listStack.length - 1].indent) {
+          const depth = listStack.length;
+          const marker = depth === 1 ? 'circle' : 'square';
+          html += `<ul style="margin: 4px 0 4px 20px; padding-left: 16px; list-style-type: ${marker};">`;
+          listStack.push({ indent, liOpen: false });
+        } else {
+          while (listStack.length > 1 && indent < listStack[listStack.length - 1].indent) {
+            closeListLevel();
+          }
         }
-        html += `<li>${formattedLine.slice(2)}</li>`;
+
+        const current = listStack[listStack.length - 1];
+        if (current.liOpen) {
+          html += '</li>';
+        }
+        html += `<li>${itemContent}`;
+        current.liOpen = true;
       } else {
-        if (inList) {
-          html += '</ul>';
-          inList = false;
-        }
+        closeAllLists();
         if (formattedLine.length > 0) {
           html += `<p>${formattedLine}</p>`;
         }
       }
     }
-    if (inList) html += '</ul>';
+
+    closeAllLists();
     return html || `<p>${escaped}</p>`;
   }
 
@@ -445,6 +494,14 @@
     const q = (questionText || '').trim();
     if (!q || !activeDocument || isQuerying || isUploading) return;
 
+    const priorHistory = chatHistory
+      .slice(-6)
+      .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && m.content)
+      .map((m) => ({
+        role: m.role,
+        content: String(m.content).slice(0, 2200)
+      }));
+
     chatHistory.push({ role: 'user', content: q });
     chatInput.value = '';
     chatInput.style.height = 'auto';
@@ -462,6 +519,7 @@
         body: JSON.stringify({
           question: q,
           document_id: activeDocument.document_id,
+          chat_history: priorHistory,
           csrf_token: csrfToken
         })
       });

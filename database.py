@@ -19,10 +19,14 @@ import csv
 import io
 import logging
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 
 from werkzeug.security import generate_password_hash, check_password_hash
+
+from clinical_schema import load_clinical_thresholds
+from security.audit_ledger import GENESIS_HASH, compute_audit_entry_hash, verify_audit_chain
+from security.phi_redactor import redact_phi_text
 
 logger = logging.getLogger("wilson_database")
 
@@ -57,22 +61,106 @@ FEATURE_TO_COL_MAP = {
 
 COL_TO_FEATURE_MAP = {v: k for k, v in FEATURE_TO_COL_MAP.items()}
 
+def _build_biomarker_specs_from_config() -> List[Tuple[str, str, str, str, bool]]:
+    """Builds canonical BIOMARKER_SPECS from externalized config/clinical_thresholds.yaml."""
+    ranges = load_clinical_thresholds()["reference_ranges"]
+    return [
+        (
+            "Ceruloplasmin Level",
+            "ceruloplasmin_level",
+            "mg/dL",
+            f"{ranges['ceruloplasmin']['normal_min']} – {ranges['ceruloplasmin']['normal_max']}",
+            False,
+        ),
+        (
+            "Copper in Urine (24h)",
+            "copper_urine",
+            "µg/24h",
+            f"< {ranges['urinary_copper_24h']['normal_lt']}",
+            True,
+        ),
+        (
+            "Free Copper in Serum",
+            "free_copper_blood_serum",
+            "µg/dL",
+            f"{ranges['free_serum_copper']['normal_min']} – {ranges['free_serum_copper']['normal_max']}",
+            True,
+        ),
+        (
+            "Copper in Blood Serum",
+            "copper_blood_serum",
+            "µg/dL",
+            f"{ranges['total_serum_copper']['normal_min']} – {ranges['total_serum_copper']['normal_max']}",
+            True,
+        ),
+        (
+            "ALT (SGPT)",
+            "alt",
+            "U/L",
+            f"{ranges['alt']['normal_min']} – {ranges['alt']['normal_max']}",
+            True,
+        ),
+        (
+            "AST (SGOT)",
+            "ast",
+            "U/L",
+            f"{ranges['ast']['normal_min']} – {ranges['ast']['normal_max']}",
+            True,
+        ),
+        (
+            "Total Bilirubin",
+            "total_bilirubin",
+            "mg/dL",
+            f"{ranges['total_bilirubin']['normal_min']} – {ranges['total_bilirubin']['normal_max']}",
+            True,
+        ),
+        (
+            "Serum Albumin",
+            "albumin",
+            "g/dL",
+            f"{ranges['albumin']['normal_min']} – {ranges['albumin']['normal_max']}",
+            False,
+        ),
+        (
+            "Alkaline Phosphatase (ALP)",
+            "alkaline_phosphatase_alp",
+            "U/L",
+            f"{ranges['alkaline_phosphatase_alp']['normal_min']} – {ranges['alkaline_phosphatase_alp']['normal_max']}",
+            True,
+        ),
+        (
+            "Prothrombin Time (INR)",
+            "prothrombin_time_inr",
+            "Ratio",
+            f"{ranges['prothrombin_time_inr']['normal_min']} – {ranges['prothrombin_time_inr']['normal_max']}",
+            True,
+        ),
+        (
+            "GGT",
+            "gamma_glutamyl_transferase_ggt",
+            "U/L",
+            f"{ranges['gamma_glutamyl_transferase_ggt']['normal_min']} – {ranges['gamma_glutamyl_transferase_ggt']['normal_max']}",
+            True,
+        ),
+        (
+            "Neurological Score",
+            "neurological_symptoms_score",
+            f"Score ({int(ranges['neurological_symptoms_score']['scale_min'])}-{int(ranges['neurological_symptoms_score']['scale_max'])})",
+            "0 (Normal)",
+            True,
+        ),
+        (
+            "Cognitive Score",
+            "cognitive_function_score",
+            f"Score ({int(ranges['cognitive_function_score']['scale_min'])}-{int(ranges['cognitive_function_score']['scale_max'])})",
+            f"{int(ranges['cognitive_function_score']['scale_min'])} – {int(ranges['cognitive_function_score']['scale_max'])}",
+            False,
+        ),
+    ]
+
+
 # Canonical biomarker specifications for clinical reporting, longitudinal tracking, and delta calculations
-BIOMARKER_SPECS = [
-    ("Ceruloplasmin Level", "ceruloplasmin_level", "mg/dL", "20.0 – 40.0", False),
-    ("Copper in Urine (24h)", "copper_urine", "µg/24h", "< 40.0", True),
-    ("Free Copper in Serum", "free_copper_blood_serum", "µg/dL", "5.0 – 15.0", True),
-    ("Copper in Blood Serum", "copper_blood_serum", "µg/dL", "70.0 – 140.0", True),
-    ("ALT (SGPT)", "alt", "U/L", "7.0 – 56.0", True),
-    ("AST (SGOT)", "ast", "U/L", "10.0 – 40.0", True),
-    ("Total Bilirubin", "total_bilirubin", "mg/dL", "0.1 – 1.2", True),
-    ("Serum Albumin", "albumin", "g/dL", "3.5 – 5.0", False),
-    ("Alkaline Phosphatase (ALP)", "alkaline_phosphatase_alp", "U/L", "44.0 – 147.0", True),
-    ("Prothrombin Time (INR)", "prothrombin_time_inr", "Ratio", "0.8 – 1.1", True),
-    ("GGT", "gamma_glutamyl_transferase_ggt", "U/L", "9.0 – 48.0", True),
-    ("Neurological Score", "neurological_symptoms_score", "Score (0-10)", "0 (Normal)", True),
-    ("Cognitive Score", "cognitive_function_score", "Score (0-10)", "0 (Normal)", True)
-]
+BIOMARKER_SPECS = _build_biomarker_specs_from_config()
 
 
 def build_parameters_dict(inputs: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
@@ -146,10 +234,25 @@ def init_db(db_path: Optional[str] = None) -> None:
                 ses TEXT,
                 bmi REAL,
                 alcohol_use TEXT,
+                patient_name_enc TEXT,
+                mrn_enc TEXT,
+                mrn_blind_idx TEXT,
+                dob_enc TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cursor.execute("PRAGMA table_info(patients);")
+        pat_cols = {row[1] for row in cursor.fetchall()}
+        for col_def in (
+            ("patient_name_enc", "TEXT"),
+            ("mrn_enc", "TEXT"),
+            ("mrn_blind_idx", "TEXT"),
+            ("dob_enc", "TEXT"),
+        ):
+            if pat_cols and col_def[0] not in pat_cols:
+                cursor.execute(f"ALTER TABLE patients ADD COLUMN {col_def[0]} {col_def[1]};")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_patients_mrn_blind_idx ON patients(mrn_blind_idx);")
 
         # 2. Assessments Table
         cursor.execute("""
@@ -262,7 +365,7 @@ def init_db(db_path: Optional[str] = None) -> None:
             cursor.execute("ALTER TABLE users_migrated RENAME TO users;")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);")
 
-        # 4. Security Audit Log Table
+        # 4. Security Audit Log Table (Tamper-Evident SHA-256 Hash Chain)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS audit_logs (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -274,9 +377,17 @@ def init_db(db_path: Optional[str] = None) -> None:
                 status TEXT NOT NULL,
                 details TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                prev_hash TEXT,
+                entry_hash TEXT,
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL
             );
         """)
+        cursor.execute("PRAGMA table_info(audit_logs);")
+        audit_cols = {row[1] for row in cursor.fetchall()}
+        if audit_cols and "prev_hash" not in audit_cols:
+            cursor.execute("ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT;")
+        if audit_cols and "entry_hash" not in audit_cols:
+            cursor.execute("ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT;")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_id ON audit_logs(user_id);")
 
@@ -1253,23 +1364,52 @@ def log_audit_event(
     **kwargs
 ) -> int:
     """
-    Records an immutable audit event in SQLite.
+    Records an immutable, tamper-evident SHA-256 hash-chained audit event in SQLite.
+    Scrubs accidental PHI patterns from details via `redact_phi_text`.
     Never pass plaintext passwords or raw clinical biomarkers to details.
     """
     actual_action = action or kwargs.get("event_type") or "UNKNOWN_ACTION"
+    safe_details = redact_phi_text(details) if isinstance(details, str) else details
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     target_path = db_path or DEFAULT_DB_PATH
     try:
         with open_db(target_path) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
             cursor = conn.cursor()
+            cursor.execute("SELECT entry_hash FROM audit_logs ORDER BY log_id DESC LIMIT 1;")
+            prev_row = cursor.fetchone()
+            prev_hash = prev_row["entry_hash"] if (prev_row and prev_row["entry_hash"]) else GENESIS_HASH
+            entry_hash = compute_audit_entry_hash(
+                prev_hash=prev_hash,
+                user_id=user_id,
+                username=username,
+                action=actual_action,
+                resource_id=resource_id,
+                ip_address=ip_address,
+                status=status,
+                details=safe_details,
+                created_at=created_at,
+            )
             cursor.execute("""
-                INSERT INTO audit_logs (user_id, username, action, resource_id, ip_address, status, details)
-                VALUES (?, ?, ?, ?, ?, ?, ?);
-            """, (user_id, username, actual_action, resource_id, ip_address, status, details))
+                INSERT INTO audit_logs (
+                    user_id, username, action, resource_id, ip_address,
+                    status, details, created_at, prev_hash, entry_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """, (
+                user_id, username, actual_action, resource_id, ip_address,
+                status, safe_details, created_at, prev_hash, entry_hash
+            ))
             conn.commit()
             return cursor.lastrowid
     except Exception as e:
         logger.warning("Failed to record audit log: %s", e)
         return -1
+
+
+def verify_audit_log_integrity(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Verifies SHA-256 hash-chain integrity across all rows in `audit_logs`."""
+    return verify_audit_chain(db_path or DEFAULT_DB_PATH)
 
 
 def get_recent_audit_logs(limit: int = 100, db_path: Optional[str] = None) -> List[Dict[str, Any]]:

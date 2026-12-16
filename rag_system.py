@@ -583,16 +583,14 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
 
 def calculate_patient_leipzig_score(p_data: dict) -> str:
     """
-    Calculates the Leipzig Consensus Score strictly from objectively evaluated
-    patient parameters available in the record (ceruloplasmin, 24h urinary copper,
-    Kayser-Fleischer rings, and ATP7B mutation).
-    
-    In accordance with clinical guidelines and project documentation:
-    - Custom assessment scores (Neurological / Psychiatric) are reported as contextual
-      findings but are NOT assumed to equate to formal Leipzig neurological manifestation points.
-    - Unassessed or unavailable criteria (Biopsy, Coombs test) are explicitly documented as unassessed (0 pts).
-    - Missing patient parameters are marked as 'Not available' and do not silently add points.
-    - Diagnostic interpretation is presented as clinical decision support, emphasizing physician confirmation.
+    Calculates the complete 7-domain EASL/AASLD Leipzig Consensus Score strictly
+    by delegating to `PatientClinicalSchema.from_legacy_dict` and `evaluate_leipzig_score`
+    using externalized thresholds from `config/clinical_thresholds.yaml`.
+
+    - Never fabricates normal values for missing/UNASSESSED parameters.
+    - Custom screening scores (Neurological / Psychiatric) are reported contextually
+      and do NOT equate to formal specialist/MRI Leipzig points.
+    - Diagnostic interpretation is presented as clinical decision support.
     """
     if not p_data or not isinstance(p_data, dict):
         return (
@@ -600,111 +598,67 @@ def calculate_patient_leipzig_score(p_data: dict) -> str:
             "or enter clinical biomarkers to calculate a patient-specific Leipzig score."
         )
 
-    score = 0
-    lines = []
-    lines.append("Patient-Specific Leipzig Score Evaluation (AASLD / EASL Criteria)\n")
-
-    # 1. Kayser-Fleischer Rings (Slit-lamp examination)
-    kfr = p_data.get("Kayser-Fleischer Rings")
-    if kfr is None or str(kfr).strip() == "":
-        lines.append("• Kayser-Fleischer Rings: Not available in record (0 pts assigned)")
-    else:
-        try:
-            kfr_val = int(float(kfr))
-            if kfr_val == 1:
-                score += 2
-                lines.append("• Kayser-Fleischer Rings: Present (+2 pts) [Corneal copper deposition observed]")
-            else:
-                lines.append("• Kayser-Fleischer Rings: Absent (0 pts)")
-        except (ValueError, TypeError):
-            lines.append(f"• Kayser-Fleischer Rings: Recorded as '{kfr}' (0 pts assigned)")
-
-    # 2. Serum Ceruloplasmin
-    cerulo = p_data.get("Ceruloplasmin Level")
-    if cerulo is None or str(cerulo).strip() == "":
-        lines.append("• Serum Ceruloplasmin: Not available in record (0 pts assigned)")
-    else:
-        try:
-            c_val = float(cerulo)
-            if c_val < 10.0:
-                score += 2
-                lines.append(f"• Serum Ceruloplasmin: {c_val:.1f} mg/dL (+2 pts) [< 10 mg/dL, strongly indicative]")
-            elif 10.0 <= c_val < 20.0:
-                score += 1
-                lines.append(f"• Serum Ceruloplasmin: {c_val:.1f} mg/dL (+1 pt) [10–19.9 mg/dL, borderline low]")
-            else:
-                lines.append(f"• Serum Ceruloplasmin: {c_val:.1f} mg/dL (0 pts) [≥ 20 mg/dL, within normal range 20–40 mg/dL]")
-        except (ValueError, TypeError):
-            lines.append(f"• Serum Ceruloplasmin: Recorded as '{cerulo}' (0 pts assigned)")
-
-    # 3. 24-Hour Urinary Copper Excretion
-    u_cu = p_data.get("Copper in Urine")
-    if u_cu is None or str(u_cu).strip() == "":
-        lines.append("• 24h Urinary Copper: Not available in record (0 pts assigned)")
-    else:
-        try:
-            u_val = float(u_cu)
-            if u_val > 100.0:
-                score += 2
-                lines.append(f"• 24h Urinary Copper: {u_val:.1f} µg/24h (+2 pts) [> 100 µg/24h (>2× ULN), pathological overload]")
-            elif 40.0 <= u_val <= 100.0:
-                score += 1
-                lines.append(f"• 24h Urinary Copper: {u_val:.1f} µg/24h (+1 pt) [40–100 µg/24h (1–2× ULN), intermediate elevation]")
-            else:
-                lines.append(f"• 24h Urinary Copper: {u_val:.1f} µg/24h (0 pts) [< 40 µg/24h, within normal limits]")
-        except (ValueError, TypeError):
-            lines.append(f"• 24h Urinary Copper: Recorded as '{u_cu}' (0 pts assigned)")
-
-    # 4. ATP7B Mutation Analysis
-    gene = p_data.get("ATB7B Gene Mutation")
-    if gene is None or str(gene).strip() == "":
-        lines.append("• ATP7B Mutation Analysis: Not available in record (0 pts assigned)")
-    else:
-        try:
-            g_val = int(float(gene))
-            if g_val == 1:
-                score += 2
-                lines.append("• ATP7B Mutation Analysis: Pathogenic mutation detected (+2 pts)")
-            else:
-                lines.append("• ATP7B Mutation Analysis: No mutation detected / Normal (0 pts)")
-        except (ValueError, TypeError):
-            lines.append(f"• ATP7B Mutation Analysis: Recorded as '{gene}' (0 pts assigned)")
-
-    # 5. Neurological / Psychiatric Manifestation Evaluation (Explicitly distinct from formal Leipzig scoring)
-    neuro = p_data.get("Neurological Symptoms Score")
-    psych = p_data.get("Psychiatric Symptoms")
-    neuro_str = f"{neuro}" if neuro is not None else "Not recorded"
-    psych_str = "Reported" if str(psych).strip() in ("1", "Yes", "true") else ("Not reported" if psych is not None else "Not recorded")
-    lines.append(
-        f"• Neurological & Psychiatric Findings: Recorded assessment score = {neuro_str} (Psychiatric: {psych_str}). "
-        f"Note: Formal Leipzig neurological manifestation points (0–2) require structured neurological examination "
-        f"and brain MRI by a specialist, so no points are assumed here (0 pts counted)."
+    from clinical_schema import (
+        ClinicalStatus,
+        PatientClinicalSchema,
+        evaluate_leipzig_score,
+        load_clinical_thresholds,
     )
 
-    # 6. Unassessed Criteria (Biopsy & Coombs)
-    lines.append("• Hepatic Copper Content (Liver Biopsy): Quantification not available in patient record (unassessed, 0 pts)")
-    lines.append("• Coombs-Negative Hemolytic Anemia: Coombs test not available in patient record (unassessed, 0 pts)")
+    cfg = load_clinical_thresholds()
+    patient = PatientClinicalSchema.from_legacy_dict(p_data, thresholds=cfg)
+    result = evaluate_leipzig_score(patient, thresholds=cfg)
 
-    # Diagnostic Likelihood & Interpretation (Clinical Decision Support Wording)
-    lines.append(f"\nTotal Leipzig Score from Evaluated Criteria: {score} points\n")
-    if score >= 4:
+    lines = ["Patient-Specific Leipzig Score Evaluation (EASL / AASLD 7-Domain Criteria)\n"]
+
+    for dom_id, dom_eval in result.domain_breakdown.items():
+        if dom_eval.status == ClinicalStatus.UNASSESSED:
+            lines.append(f"• {dom_eval.display_name}: UNASSESSED (0 pts assigned) [{dom_eval.rationale}]")
+        else:
+            pts_fmt = f"{dom_eval.points:+d} pt" if abs(dom_eval.points) == 1 else f"{dom_eval.points:+d} pts"
+            if dom_eval.points == 0:
+                pts_fmt = "0 pts"
+            lines.append(f"• {dom_eval.display_name}: {dom_eval.status.value} ({pts_fmt}) [{dom_eval.rationale}]")
+
+    # Contextual intake screening note (distinct from formal Domain 2 neuropsychiatric/MRI scoring)
+    neuro = p_data.get("Neurological Symptoms Score")
+    psych = p_data.get("Psychiatric Symptoms")
+    neuro_str = f"{neuro}" if neuro is not None and str(neuro).strip() != "" else "Not recorded"
+    psych_str = (
+        "Reported"
+        if str(psych).strip() in ("1", "Yes", "yes", "True", "true")
+        else ("Not reported" if psych is not None and str(psych).strip() != "" else "Not recorded")
+    )
+    lines.append(
+        f"• Intake Screening Context (Neuro/Psych): Neurological score = {neuro_str}, Psychiatric = {psych_str}. "
+        f"(Screening metrics are contextual only; formal Leipzig Domain 2 points require specialist neurological exam or brain MRI.)"
+    )
+
+    score = result.confirmed_leipzig_score
+    lines.append(
+        f"\nConfirmed Leipzig Score from Assessed Domains: {score} points "
+        f"(Assessed: {len(result.assessed_domains)}/7; Possible range with unassessed domains: [{result.possible_min_score}, {result.possible_max_score}])"
+    )
+    if result.unassessed_domains:
+        lines.append(f"Unassessed Domains: {', '.join(result.unassessed_domains)}")
+
+    if result.warnings:
+        lines.append("\n• Clinical & Methodological Notices:")
+        for w in result.warnings:
+            lines.append(f"  - {w}")
+
+    lines.append(f"\n• Clinical Interpretation:\n  {result.diagnostic_label}.")
+    if result.diagnostic_category == "ESTABLISHED_HIGHLY_LIKELY":
         lines.append(
-            f"• Clinical Interpretation:\n"
-            f"  The calculated Leipzig score from the available assessment data is {score}. "
-            f"This falls within a range associated with a higher likelihood of Wilson Disease, "
-            f"but formal clinical diagnosis requires comprehensive evaluation and confirmation by your treating hepatologist or physician."
+            "  Formal clinical diagnosis requires comprehensive evaluation and confirmation by your treating hepatologist or neurologist."
         )
-    elif score == 3:
+    elif result.diagnostic_category == "PROBABLE":
         lines.append(
-            f"• Clinical Interpretation:\n"
-            f"  The calculated Leipzig score from the available assessment data is {score} (Probable Wilson's disease). "
-            f"Further diagnostic work-up—including formal neurological/brain MRI scoring, penicillamine challenge, or liver biopsy—is clinically indicated."
+            "  Further diagnostic work-up—including ophthalmic slit-lamp exam, formal neurological/brain MRI evaluation, ACMG ATP7B sequencing, or liver biopsy—is clinically indicated."
         )
     else:
         lines.append(
-            f"• Clinical Interpretation:\n"
-            f"  The calculated Leipzig score from the available assessment data is {score} (Lower statistical likelihood based on evaluated markers). "
-            f"Clinical follow-up remains important if hepatic or neurological symptoms persist."
+            "  Clinical follow-up remains important if hepatic or neurological symptoms persist or unassessed domains remain."
         )
 
     lines.append(CLINICAL_CDS_NOTE)

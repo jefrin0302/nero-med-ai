@@ -63,7 +63,7 @@ import uuid
 import shutil
 import re
 from werkzeug.utils import secure_filename
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 
 from rag_system import (
@@ -79,6 +79,20 @@ from clinical_evaluation import (
     calculate_patient_leipzig_breakdown,
     generate_physician_next_steps
 )
+from clinical_schema import PatientClinicalSchema
+from clinical_safety import evaluate_clinical_safety
+from fhir_integration import (
+    get_cds_services_discovery,
+    get_smart_configuration,
+    handle_order_select_hook,
+    handle_patient_view_hook,
+)
+from pilot import (
+    SpecialistFeedbackRecord,
+    SpecialistFeedbackStore,
+    compute_pilot_workflow_kpis,
+)
+from security import install_phi_redaction_filter
 from database import (
     init_db,
     ensure_default_accounts,
@@ -151,6 +165,8 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("wilson_app")
+install_phi_redaction_filter(logging.getLogger())
+install_phi_redaction_filter(logger)
 
 app = Flask(__name__)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
@@ -184,6 +200,10 @@ else:
 
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=15)
+app.config['CORS_ALLOWED_ORIGINS'] = [
+    o.strip() for o in os.environ.get("FHIR_CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()
+]
 app.config['DB_PATH'] = os.environ.get("WILSON_DB_PATH", DEFAULT_DB_PATH)
 UPLOAD_FOLDER = "static/uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -202,11 +222,30 @@ app.register_blueprint(simplify_bp)
 
 @app.after_request
 def add_security_headers(response):
-    """Adds defensive HTTP security headers to all responses."""
+    """Adds defensive HTTP security headers and configurable FHIR/CDS CORS allowlist."""
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['X-XSS-Protection'] = '1; mode=block'
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    response.headers['Content-Security-Policy'] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://unpkg.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'self'"
+    )
+    response.headers['Permissions-Policy'] = 'geolocation=(), microphone=(self), camera=()'
+
+    if request.path == "/.well-known/smart-configuration" or request.path.startswith("/cds-services"):
+        origin = request.headers.get("Origin")
+        allowed = app.config.get("CORS_ALLOWED_ORIGINS") or []
+        if origin and origin in allowed:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return response
 
 def get_active_db_path():
@@ -2049,6 +2088,16 @@ def historical_assessment_report(assessment_id):
         leipzig_total = leipzig_breakdown.get("total_score", 0)
         physician_steps = generate_physician_next_steps(pred_label, prob, inputs_dict, leipzig_total)
 
+        patient_schema = PatientClinicalSchema.from_legacy_dict(inputs_dict)
+        safety_result = evaluate_clinical_safety(
+            patient_schema,
+            leipzig_result=leipzig_breakdown,
+            ml_probability=prob,
+        )
+        safety_assessment = safety_result.model_dump(mode="json")
+        if safety_result.safe_response_envelope.override_applied and safety_result.safe_response_envelope.required_clinical_actions:
+            physician_steps = list(safety_result.safe_response_envelope.required_clinical_actions) + physician_steps
+
         # Model breakdown (safely parse percentage without double-scaling)
         def _parse_model_pct(v):
             if v is None:
@@ -2095,6 +2144,8 @@ def historical_assessment_report(assessment_id):
             data=inputs_dict,
             clinical_table=clinical_table,
             leipzig_breakdown=leipzig_breakdown,
+            safety_assessment=safety_assessment,
+            safety_envelope=safety_assessment["safe_response_envelope"],
             physician_steps=physician_steps,
             used_synthetic=False,
             clinical_advice=None,
@@ -2282,10 +2333,38 @@ def submit():
             rag_advice = rag_assistant.get_clinical_recommendations(patient_dict, txt)
             rec_telemetry = getattr(rag_assistant, "_last_recommendation_telemetry", None)
 
-        # Dynamic Patient-Based Clinical Evaluation & Interpretation (Issue-7)
+        # Capture optional Phase 1 / Phase 2 structured form inputs without altering the 23-feature ML vector
+        extended_clinical_dict = dict(patient_dict)
+        optional_phase_keys = (
+            "hepatic_copper_quantitative", "rhodanine_stain", "kf_exam_method",
+            "coombs_negative_hemolytic_anemia", "neuropsychiatric_or_mri",
+            "specialist_neuro_exam", "brain_mri_typical", "acute_hepatitis_present",
+            "atp7b_allele_1_tier", "atp7b_allele_2_tier", "atp7b_phase_status",
+            "hepatic_encephalopathy", "acute_liver_injury", "wbc_count",
+            "treatment_regimen", "initiation_or_escalation_phase",
+            "anc", "platelets", "hemoglobin", "urine_protein_24h",
+            "proteinuria_dipstick_positive", "hemolyzed_sample", "lipemic_sample",
+            "icteric_sample", "non_trace_element_free_tube", "incomplete_24h_urine_collection",
+        )
+        for opt_k in optional_phase_keys:
+            opt_v = request.form.get(opt_k)
+            if opt_v is not None and str(opt_v).strip() != "":
+                extended_clinical_dict[opt_k] = opt_v
+
+        # Dynamic Patient-Based Clinical Evaluation & Interpretation (Phase 1 + Phase 2 Safety)
         clinical_table = evaluate_clinical_parameters(patient_dict)
-        leipzig_breakdown = calculate_patient_leipzig_breakdown(patient_dict)
+        leipzig_breakdown = calculate_patient_leipzig_breakdown(extended_clinical_dict)
         physician_steps = generate_physician_next_steps(pred, prob, patient_dict, leipzig_breakdown["total_score"])
+
+        patient_schema = PatientClinicalSchema.from_legacy_dict(extended_clinical_dict)
+        safety_result = evaluate_clinical_safety(
+            patient_schema,
+            leipzig_result=leipzig_breakdown,
+            ml_probability=prob,
+        )
+        safety_assessment = safety_result.model_dump(mode="json")
+        if safety_result.safe_response_envelope.override_applied and safety_result.safe_response_envelope.required_clinical_actions:
+            physician_steps = list(safety_result.safe_response_envelope.required_clinical_actions) + physician_steps
 
         # 3. Persist Assessment to Database (Only after prediction & clinical scoring succeed)
         model_ver = "v2.0.0-calibrated"
@@ -2328,6 +2407,8 @@ def submit():
             data=patient_dict,
             clinical_table=clinical_table,
             leipzig_breakdown=leipzig_breakdown,
+            safety_assessment=safety_assessment,
+            safety_envelope=safety_assessment["safe_response_envelope"],
             physician_steps=physician_steps,
             used_synthetic=used_syn,
             clinical_advice=rag_advice,
@@ -3171,6 +3252,116 @@ def api_transcribe():
 @roles_required("admin", "clinician")
 def uploaded_file(filename):
     return send_from_directory(UPLOAD_FOLDER, filename)
+
+
+# ============================
+# SMART ON FHIR & HL7 CDS HOOKS 2.0
+# ============================
+@app.route("/.well-known/smart-configuration", methods=["GET"])
+def smart_configuration():
+    """SMART App Launch v2 discovery endpoint."""
+    base_url = request.host_url.rstrip("/")
+    return jsonify(get_smart_configuration(base_url=base_url)), 200
+
+
+@app.route("/cds-services", methods=["GET"])
+def cds_services_discovery():
+    """HL7 CDS Hooks 2.0 service discovery endpoint."""
+    return jsonify(get_cds_services_discovery()), 200
+
+
+@app.route("/cds-services/<string:service_id>", methods=["POST"])
+def cds_services_invoke(service_id: str):
+    """HL7 CDS Hooks 2.0 execution endpoint for patient-view and order-select."""
+    if service_id not in ("neuromed-patient-view", "neuromed-order-select"):
+        return jsonify({"error": f"Unknown CDS service '{service_id}'"}), 404
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("context"), dict):
+        return jsonify({"error": "Invalid CDS Hooks JSON payload: 'context' object is required."}), 400
+
+    base_url = request.host_url.rstrip("/")
+    shadow_mode = app.config.get("PILOT_SHADOW_MODE")
+    shadow_log_path = app.config.get("PILOT_SHADOW_LOG_PATH")
+    try:
+        if service_id == "neuromed-patient-view":
+            result = handle_patient_view_hook(
+                payload,
+                smart_launch_base_url=base_url,
+                shadow_mode=shadow_mode,
+                shadow_log_path=shadow_log_path,
+            )
+        else:
+            result = handle_order_select_hook(
+                payload,
+                smart_launch_base_url=base_url,
+                shadow_mode=shadow_mode,
+                shadow_log_path=shadow_log_path,
+            )
+        return jsonify(result), 200
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except Exception as e:
+        logger.exception("CDS Hooks execution error for %s: %s", service_id, e)
+        return jsonify({"error": "Internal CDS Hooks evaluation error."}), 500
+
+
+# ============================
+# PHASE 6: US HOSPITAL PILOT APIS
+# ============================
+@app.route("/api/pilot/feedback", methods=["POST"])
+@roles_required("admin", "clinician")
+def api_pilot_feedback():
+    """Records specialist clinical rubric feedback and threshold sign-off during US pilot."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "error": "JSON body is required."}), 400
+
+    try:
+        from pydantic import ValidationError
+        record = SpecialistFeedbackRecord.model_validate(payload)
+    except ValidationError as ve:
+        return jsonify({"success": False, "error": "Validation error", "details": ve.errors()}), 400
+
+    store = SpecialistFeedbackStore(storage_path=app.config.get("PILOT_FEEDBACK_PATH"))
+    saved = store.record_feedback(record)
+    log_audit_event(
+        action="PILOT_SPECIALIST_FEEDBACK",
+        status="SUCCESS",
+        username=session.get("username"),
+        user_id=session.get("user_id"),
+        ip_address=get_client_ip(),
+        details=(
+            f"Recorded pilot feedback {saved.feedback_id} ({saved.specialty.value}) "
+            f"for case {saved.case_id}; leipzig_concordant={saved.leipzig_concordant}"
+        ),
+        db_path=get_active_db_path(),
+    )
+    return jsonify({
+        "success": True,
+        "feedback": saved.model_dump(mode="json"),
+        "summary": store.compute_feedback_summary(),
+    }), 201
+
+
+@app.route("/api/pilot/kpis", methods=["GET"])
+@roles_required("admin", "clinician", "technician")
+def api_pilot_kpis():
+    """Returns silent-mode CDS workflow ROI KPIs and specialist feedback concordance summary."""
+    shadow_kpis = compute_pilot_workflow_kpis(log_path=app.config.get("PILOT_SHADOW_LOG_PATH"))
+    feedback_summary = SpecialistFeedbackStore(
+        storage_path=app.config.get("PILOT_FEEDBACK_PATH")
+    ).compute_feedback_summary()
+    return jsonify({
+        "success": True,
+        "pilot_shadow_mode": (
+            bool(app.config["PILOT_SHADOW_MODE"])
+            if app.config.get("PILOT_SHADOW_MODE") is not None
+            else os.environ.get("PILOT_SHADOW_MODE", "false").strip().lower() in ("true", "1", "yes")
+        ),
+        "shadow_workflow_kpis": shadow_kpis,
+        "specialist_feedback_summary": feedback_summary,
+    }), 200
 
 
 # ============================

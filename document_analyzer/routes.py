@@ -117,6 +117,7 @@ def document_analyzer_chat():
     data = request.get_json(silent=True) or {}
     question = (data.get("question") or data.get("message") or "").strip()
     requested_doc_id = (data.get("document_id") or "").strip()
+    client_history = data.get("chat_history")
     active_doc_id = session.get("doc_analyzer_active_doc_id")
 
     if not active_doc_id:
@@ -143,6 +144,7 @@ def document_analyzer_chat():
             document_id=active_doc_id,
             user_id=user_id,
             question=question,
+            client_history=client_history if isinstance(client_history, list) else None,
         )
         log_audit_event(
             action="DOCUMENT_ANALYZER_QUERY",

@@ -45,7 +45,48 @@ CRITICAL RULES:
    "The uploaded document does not contain enough information to answer this question."
    Never guess, fabricate, or fill in gaps.
 4. Cite page references (e.g., [Page 1]) when quoting or summarizing findings from the excerpts.
-5. Keep the response concise, structured, and clinically clear."""
+5. Keep the response concise, structured, and clinically clear.
+6. Always use plain Unicode symbols (such as ≥, ≤, ±, ≈, ×, μ, °); never use LaTeX or $...$ math delimiters.
+7. For follow-up questions or reformatting requests (e.g., listing, simplifying, or elaborating an earlier bullet), use RECENT CONVERSATION to resolve references while keeping every fact and [Page N] citation grounded strictly in the PROVIDED DOCUMENT EXCERPTS and prior verified assistant response."""
+
+
+_COMPOUND_HYPHEN_PREFIXES = frozenset({
+    "non", "anti", "pre", "post", "sub", "multi", "co", "cross",
+    "long", "short", "first", "second", "follow", "dose", "high", "low",
+})
+
+_LATEX_SYMBOL_PATTERNS = (
+    (re.compile(r"\\geq?(?![a-zA-Z])"), "≥"),
+    (re.compile(r"\\leq?(?![a-zA-Z])"), "≤"),
+    (re.compile(r"\\pm(?![a-zA-Z])"), "±"),
+    (re.compile(r"\\approx(?![a-zA-Z])"), "≈"),
+    (re.compile(r"\\times(?![a-zA-Z])"), "×"),
+    (re.compile(r"\\mu(?![a-zA-Z])"), "μ"),
+    (re.compile(r"\\%"), "%"),
+)
+
+
+def normalize_clinical_symbols(text: str) -> str:
+    """Converts inline LaTeX math symbols (e.g. $\\ge 4$) into clean Unicode symbols."""
+    if not text:
+        return ""
+    out = str(text)
+    # Convert Greek/comparison commands BEFORE unwrapping \text{...} so \mu\text{g} -> μg cleanly
+    for pattern, replacement in _LATEX_SYMBOL_PATTERNS:
+        out = pattern.sub(replacement, out)
+    out = re.sub(r"\\(?:text|mathrm|mathbf)\{([^{}]+)\}", r"\1", out)
+    # Replace LaTeX math spacing commands (\ , \,, \;, \:) cleanly
+    out = re.sub(r"\\[,;: ]", " ", out)
+    # Unwrap inline $...$ spans that contain comparison/math/unit symbols while keeping currency like $50
+    out = re.sub(
+        r"\$([^$\n]*[≥≤±≈×μ<>%][^$\n]*)\$",
+        lambda m: re.sub(r"[ \t]{2,}", " ", m.group(1).strip()),
+        out,
+    )
+    return out
+
+
+_normalize_clinical_symbols = normalize_clinical_symbols
 
 
 def _sanitize_id(value: str) -> str:
@@ -56,8 +97,15 @@ def _sanitize_id(value: str) -> str:
     return cleaned
 
 
+def _rejoin_hyphenated_linewrap(match: re.Match) -> str:
+    left, right = match.group(1), match.group(2)
+    if left.lower() in _COMPOUND_HYPHEN_PREFIXES:
+        return f"{left}-{right}"
+    return f"{left}{right}"
+
+
 def _clean_text(raw: str) -> str:
-    """Normalizes ligatures, smart punctuation, and excessive whitespace while preserving clinical values."""
+    """Normalizes ligatures, smart punctuation, hyphenated wraps, and excessive whitespace."""
     if not raw:
         return ""
     text = raw.replace("\ufb01", "fi").replace("\ufb02", "fl")
@@ -66,14 +114,74 @@ def _clean_text(raw: str) -> str:
     text = text.replace("\u2018", "'").replace("\u2019", "'")
     text = text.replace("\u201c", '"').replace("\u201d", '"')
     text = text.replace("\r\n", "\n").replace("\r", "\n")
+    # Preserve hyphen for capitalized proper compounds (e.g. Kayser-Fleischer) across line wraps
+    text = re.sub(r"([A-Za-z]{2,})[ \t]*-[ \t]*\n[ \t]*([A-Z][a-z]+)", r"\1-\2", text)
+    # Rejoin broken line-wrap words while preserving hyphen on compound prefixes (follow-up, anti-copper)
+    text = re.sub(r"([A-Za-z]{2,})[ \t]*-[ \t]*\n[ \t]*([a-z]{2,})", _rejoin_hyphenated_linewrap, text)
+    # Unwrap soft single newlines inside paragraphs while preserving double-newline breaks and list items
+    text = re.sub(r"(?<!\n)\n(?![\n•\-*]|\d+[.)]\s)", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
 
+def _strip_recurring_headers_footers(raw_pages: List[Tuple[int, str]]) -> List[Tuple[int, str]]:
+    """Removes repeating top/bottom journal headers and footers across multi-page PDFs."""
+    non_empty_pages = []
+    for p_num, p_text in raw_pages:
+        lines = [ln.strip() for ln in (p_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+        non_blank = [ln for ln in lines if ln]
+        if len(non_blank) >= 3:
+            non_empty_pages.append((p_num, lines, non_blank))
+
+    if len(non_empty_pages) < 3:
+        return raw_pages
+
+    def _norm_line(ln: str) -> str:
+        return re.sub(r"\d+", "#", re.sub(r"\s+", " ", ln.strip())).lower()
+
+    edge_counts: Dict[str, int] = {}
+    for _, _, non_blank in non_empty_pages:
+        edge_lines = [non_blank[0], non_blank[-1]]
+        seen_on_page = set()
+        for ln in edge_lines:
+            if len(ln) <= 120:
+                norm = _norm_line(ln)
+                if norm and norm not in seen_on_page:
+                    seen_on_page.add(norm)
+                    edge_counts[norm] = edge_counts.get(norm, 0) + 1
+
+    threshold = max(3, int(len(non_empty_pages) * 0.5))
+    recurring = {norm for norm, cnt in edge_counts.items() if cnt >= threshold}
+    if not recurring:
+        return raw_pages
+
+    cleaned_pages: List[Tuple[int, str]] = []
+    for p_num, p_text in raw_pages:
+        lines = (p_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        non_blank_indices = [idx for idx, ln in enumerate(lines) if ln.strip()]
+        if len(non_blank_indices) < 3:
+            cleaned_pages.append((p_num, p_text))
+            continue
+        edge_indices = {non_blank_indices[0], non_blank_indices[-1]}
+        kept_lines = [
+            ln for idx, ln in enumerate(lines)
+            if not (idx in edge_indices and len(ln.strip()) <= 120 and _norm_line(ln) in recurring)
+        ]
+        cleaned_pages.append((p_num, "\n".join(kept_lines)))
+    return cleaned_pages
+
+
+_PROTECTED_ABBREV_PATTERN = re.compile(
+    r"(?<!\bet al\.)(?<!\bFig\.)(?<!\bTab\.)(?<!\bTable\.)(?<!\bDr\.)(?<!\bProf\.)"
+    r"(?<!\bMr\.)(?<!\bMrs\.)(?<!\bMs\.)(?<!\bNo\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)"
+    r"(?<!\bca\.)(?<!\bapprox\.)(?<!\b[A-Z]\.)(?<=[.!?])\s+(?=[A-Z0-9\[(])"
+)
+
+
 def _split_sentences(text: str) -> List[str]:
-    """Splits text into sentences while respecting common abbreviations and decimals."""
-    parts = re.split(r"(?<=[.!?])\s+(?=[A-Z0-9\[(])", text.strip())
+    """Splits text into sentences while respecting common clinical abbreviations and decimals."""
+    parts = _PROTECTED_ABBREV_PATTERN.split(text.strip())
     return [p.strip() for p in parts if p and p.strip()]
 
 
@@ -108,11 +216,15 @@ def extract_document_pages(file_bytes: bytes, filename: str) -> List[Dict[str, A
                 except Exception:
                     raise ValueError("This PDF is encrypted and cannot be read.")
 
-            for idx, page in enumerate(reader.pages):
-                raw_text = page.extract_text() or ""
+            raw_pages = [
+                (idx + 1, page.extract_text() or "")
+                for idx, page in enumerate(reader.pages)
+            ]
+            raw_pages = _strip_recurring_headers_footers(raw_pages)
+            for page_num, raw_text in raw_pages:
                 cleaned = _clean_text(raw_text)
                 if cleaned:
-                    pages.append({"page": idx + 1, "text": cleaned})
+                    pages.append({"page": page_num, "text": cleaned})
         except ValueError:
             raise
         except Exception as exc:
@@ -523,11 +635,20 @@ class DocumentAnalyzerService:
 
         cosine_sims = np.dot(embeddings, q_emb)
 
+        q_lower = (query or "").lower()
+        meta_query = any(t in q_lower for t in ("author", "acknowledg", "conflict of interest", "funding", "reference", "search strategy"))
+        boilerplate_re = re.compile(
+            r"\b(?:author contributions|acknowledg(?:e)?ments?|conflict of interest|competing interests|clinicaltrials\.gov)\b",
+            re.IGNORECASE,
+        )
+
         scored: List[Tuple[float, float, int]] = []
         for idx, chunk in enumerate(chunks):
             cos_sim = float(cosine_sims[idx])
             kw_score = self._keyword_overlap_score(query, chunk["text"])
             combined = (0.85 * cos_sim) + (0.15 * kw_score)
+            if not meta_query and boilerplate_re.search(chunk["text"]):
+                combined *= 0.55
             scored.append((combined, cos_sim, idx))
 
         # For summary-like questions on compact documents, give broad coverage
@@ -549,47 +670,406 @@ class DocumentAnalyzerService:
             })
         return meta, results
 
+    def _format_history_window(
+        self,
+        recent_history: Optional[List[Dict[str, Any]]],
+        max_turns: int = 6,
+        max_total_chars: int = 4500,
+    ) -> str:
+        """Builds a bounded sliding-window conversation string preserving full recent assistant output."""
+        if not recent_history:
+            return ""
+        valid = [
+            m for m in recent_history
+            if isinstance(m, dict)
+            and m.get("role") in ("user", "assistant")
+            and str(m.get("content") or "").strip()
+        ]
+        if not valid:
+            return ""
+        window = valid[-max_turns:]
+        last_assistant_idx = max(
+            (i for i, m in enumerate(window) if m.get("role") == "assistant"),
+            default=-1,
+        )
+        selected_reversed: List[str] = []
+        used_chars = 0
+        for idx in range(len(window) - 1, -1, -1):
+            msg = window[idx]
+            role_label = "Clinician" if msg.get("role") == "user" else "Assistant"
+            turn_cap = 2200 if idx == last_assistant_idx else 600
+            content = str(msg.get("content") or "").strip()[:turn_cap]
+            entry = f"{role_label}: {content}"
+            if selected_reversed and (used_chars + len(entry) + 1 > max_total_chars):
+                break
+            if len(entry) > max_total_chars:
+                entry = entry[:max_total_chars]
+            selected_reversed.append(entry)
+            used_chars += len(entry) + 1
+        if not selected_reversed:
+            return ""
+        return "RECENT CONVERSATION:\n" + "\n".join(reversed(selected_reversed)) + "\n\n"
+
+    @staticmethod
+    def _sanitize_client_history(client_history: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+        """Extracts only sanitized user turns from client fallback payloads (never trusting forged assistant turns)."""
+        if not isinstance(client_history, list):
+            return []
+        sanitized: List[Dict[str, Any]] = []
+        for item in client_history[-6:]:
+            if isinstance(item, dict) and item.get("role") == "user":
+                content = str(item.get("content") or "").replace("\n", " ").strip()[:500]
+                if content:
+                    sanitized.append({"role": "user", "content": content})
+        return sanitized[-4:]
+
+    @staticmethod
+    def _is_refusal_response(text: str) -> bool:
+        """Detects standardized document-missing refusal messages so follow-ups skip past them."""
+        t = (text or "").strip().lower()
+        if not t:
+            return True
+        refusal_markers = (
+            "the uploaded document does not contain enough information",
+            "the uploaded document does not appear to contain information",
+            "no active document found",
+            "unable to answer your question",
+        )
+        return any(marker in t for marker in refusal_markers)
+
+    @classmethod
+    def _get_last_substantive_assistant(
+        cls,
+        history: List[Dict[str, Any]],
+    ) -> Optional[Dict[str, Any]]:
+        """Returns the most recent non-refusal assistant turn from conversation history."""
+        for msg in reversed(history):
+            if (
+                isinstance(msg, dict)
+                and msg.get("role") == "assistant"
+                and str(msg.get("content") or "").strip()
+                and not cls._is_refusal_response(str(msg.get("content") or ""))
+            ):
+                return msg
+        return None
+
+    @classmethod
+    def _classify_followup_intent(
+        cls,
+        question: str,
+        existing_history: List[Dict[str, Any]],
+    ) -> Tuple[str, bool]:
+        """
+        Classifies a turn as ('standalone' | 'transform_prior' | 'referential_followup', is_simplify).
+        transform_prior takes priority whenever an action verb targets prior output or style/format
+        without introducing a new document/medical topic.
+        """
+        last_assistant = cls._get_last_substantive_assistant(existing_history)
+        if not last_assistant:
+            return "standalone", False
+
+        q_clean = re.sub(r"\s+", " ", (question or "").strip())
+        q_lower = q_clean.lower()
+        words = re.findall(r"\b\w+\b", q_lower)
+
+        # Explicit requests targeting the whole uploaded document remain standalone/retrieval queries
+        if re.search(
+            r"\b(?:this|the|uploaded)\s+(?:document|pdf|file|paper|article|guideline|report)\b",
+            q_lower,
+        ):
+            return "standalone", False
+
+        is_simplify = bool(
+            re.search(
+                r"\b(?:simplify|simpler|simple\s+way|in\s+(?:a\s+)?simple(?:\s+way|\s+terms|\s+words)?|"
+                r"plain\s+(?:language|english|terms|way)|easy\s+(?:way|terms|to\s+understand)|easier\s+to\s+understand)\b",
+                q_lower,
+            )
+        )
+        action_verb = bool(
+            re.search(
+                r"\b(?:simplify|explain|summarize|summarise|list(?:\s+(?:out|down))?|format|reformat|rewrite|"
+                r"condense|extract|give|convert|turn|break\s+down|outline|shorten|make|put)\b",
+                q_lower,
+            )
+        )
+        prior_ref = bool(
+            re.search(
+                r"\b(?:above|previous|prior|last|that|this|it|same|content|answer|response|summary|points|"
+                r"what you (?:just )?said|earlier)\b",
+                q_lower,
+            )
+        )
+        style_target = bool(
+            re.search(
+                r"\b(?:simple\s+way|simpler|plain\s+(?:language|english|terms|way)|"
+                r"easy\s+(?:way|terms|to\s+understand)|key\s+points?|main\s+points?|"
+                r"bullet(?:\s+points?)?|bullets|numbered(?:\s+list)?|short(?:er)?|brief(?:ly)?|"
+                r"table|\d+\s+(?:key\s+|main\s+)?points?)\b",
+                q_lower,
+            )
+        )
+
+        # Detect whether the query introduces a new topic/medical entity beyond generic meta/format words
+        meta_vocab = {
+            "the", "a", "an", "in", "on", "of", "to", "for", "as", "by", "with", "into", "from", "and", "or",
+            "me", "my", "you", "your", "please", "can", "could", "would", "just", "said", "only", "using",
+            "simplify", "explain", "summarize", "summarise", "list", "out", "down", "format", "reformat",
+            "rewrite", "condense", "extract", "give", "convert", "turn", "break", "outline", "shorten", "make", "put",
+            "above", "previous", "prior", "last", "that", "this", "it", "same", "content", "answer", "response",
+            "summary", "point", "points", "earlier", "what",
+            "simple", "simpler", "way", "plain", "language", "english", "terms", "words", "easy", "understand",
+            "key", "main", "bullet", "bullets", "numbered", "short", "shorter", "brief", "briefly", "table", "form",
+        }
+        topic_tokens = [w for w in words if len(w) >= 3 and not w.isdigit() and w not in meta_vocab]
+
+        if action_verb and (prior_ref or (style_target and not topic_tokens)):
+            return "transform_prior", is_simplify
+
+        ordinal_ref = bool(
+            re.search(
+                r"\b(?:first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th)\s+(?:point|item|bullet|finding|section|part|one|line)\b",
+                q_lower,
+            )
+        )
+        pronoun_ref = bool(
+            re.search(r"\b(?:it|its|that|this|those|they|them|above|previous|former|latter)\b", q_lower)
+        )
+        elaborate_ref = bool(
+            re.search(
+                r"\b(?:tell me more|explain\s+(?:more|further|that|this|it|in detail)|elaborate|expand on|what about|how about)\b",
+                q_lower,
+            )
+        )
+        if ordinal_ref or pronoun_ref or elaborate_ref or len(words) <= 5:
+            return "referential_followup", False
+
+        return "standalone", False
+
+    @staticmethod
+    def _extract_ordinal_section(assistant_text: str, question: str) -> str:
+        """Extracts the Nth top-level section/bullet from a prior assistant response when an ordinal is asked."""
+        ordinal_map = {
+            "first": 0, "1st": 0,
+            "second": 1, "2nd": 1,
+            "third": 2, "3rd": 2,
+            "fourth": 3, "4th": 3,
+            "fifth": 4, "5th": 4,
+            "last": -1,
+        }
+        m = re.search(
+            r"\b(first|second|third|fourth|fifth|last|1st|2nd|3rd|4th|5th)\s+(?:point|item|bullet|finding|section|part|one|line)\b",
+            (question or "").lower(),
+        )
+        if not m:
+            return ""
+        target_idx = ordinal_map.get(m.group(1), 0)
+
+        # Group top-level markdown bullets together with their indented child lines
+        sections: List[str] = []
+        current: List[str] = []
+        for raw_ln in (assistant_text or "").splitlines():
+            stripped = raw_ln.strip()
+            if not stripped:
+                continue
+            is_top_bullet = bool(re.match(r"^(?:[-•*]|\d+[.)])\s+", raw_ln))
+            if is_top_bullet:
+                if current:
+                    sections.append(" ".join(current))
+                current = [re.sub(r"^(?:[-•*]|\d+[.)])\s+", "", stripped)]
+            elif current:
+                current.append(re.sub(r"^(?:[-•*]|\d+[.)])\s+", "", stripped))
+        if current:
+            sections.append(" ".join(current))
+
+        if not sections:
+            return ""
+        if target_idx == -1:
+            return sections[-1][:400]
+        if 0 <= target_idx < len(sections):
+            return sections[target_idx][:400]
+        return sections[-1][:400]
+
+    def _contextualize_query(
+        self,
+        question: str,
+        existing_history: List[Dict[str, Any]],
+    ) -> str:
+        """Rewrites a referential follow-up question into a standalone search query using recent turns."""
+        last_sub = self._get_last_substantive_assistant(existing_history)
+        last_assistant = str(last_sub.get("content") or "").strip() if last_sub else ""
+        last_user = ""
+        for msg in reversed(existing_history):
+            if msg.get("role") == "user" and str(msg.get("content") or "").strip():
+                last_user = str(msg.get("content") or "").strip()
+                break
+
+        ordinal_focus = self._extract_ordinal_section(last_assistant, question)
+        if ordinal_focus:
+            deterministic_query = f"{question} — {ordinal_focus}"
+        else:
+            snippet_ctx = re.sub(r"\s+", " ", last_assistant[:350]).strip()
+            deterministic_query = " ".join(part for part in (question, last_user[:160], snippet_ctx) if part).strip()
+
+        self._init_llm()
+        if self._gemini_client is None and self._openai_llm is None:
+            return deterministic_query[:450]
+
+        history_block = self._format_history_window(existing_history[-4:], max_turns=4, max_total_chars=2400)
+        rewrite_instruction = (
+            "Rewrite the follow-up question into a concise standalone search query for retrieving clinical "
+            "document passages. Resolve pronouns (it, that, those) and ordinal references (e.g., second point) "
+            "using the recent conversation. Output ONLY the standalone search query."
+        )
+        rewrite_prompt = f"{history_block}FOLLOW-UP QUESTION: {question}\n\nSTANDALONE SEARCH QUERY:"
+
+        if self._gemini_client is not None:
+            try:
+                from google.genai import types
+
+                cfg = types.GenerateContentConfig(
+                    system_instruction=rewrite_instruction,
+                    max_output_tokens=96,
+                    temperature=0.0,
+                )
+                resp = self._gemini_client.models.generate_content(
+                    model=self._gemini_model,
+                    contents=rewrite_prompt,
+                    config=cfg,
+                )
+                rewritten = (getattr(resp, "text", None) or "").strip().strip('"\'')
+                if rewritten and len(rewritten) <= 280:
+                    return rewritten
+            except Exception as exc:
+                logger.warning("DocumentAnalyzer query rewrite (Gemini) failed: %s", exc)
+
+        if self._openai_llm is not None:
+            try:
+                from langchain_core.messages import HumanMessage, SystemMessage
+
+                resp = self._openai_llm.invoke([
+                    SystemMessage(content=rewrite_instruction),
+                    HumanMessage(content=rewrite_prompt),
+                ])
+                rewritten = (getattr(resp, "content", None) or str(resp) or "").strip().strip('"\'')
+                if rewritten and len(rewritten) <= 280:
+                    return rewritten
+            except Exception as exc:
+                logger.warning("DocumentAnalyzer query rewrite (OpenAI) failed: %s", exc)
+
+        return deterministic_query[:450]
+
+    def _hydrate_chunks_by_sources(
+        self,
+        scope_id: str,
+        document_id: str,
+        user_id: int,
+        prior_sources: Optional[List[Dict[str, Any]]],
+    ) -> List[Dict[str, Any]]:
+        """Loads full chunk records from chunks.json matching a prior assistant turn's sources."""
+        if not prior_sources:
+            return []
+        try:
+            _, chunks, _ = self._load_collection(scope_id, document_id, user_id)
+            by_idx = {int(c["chunk_index"]): c for c in chunks}
+        except Exception:
+            by_idx = {}
+
+        hydrated: List[Dict[str, Any]] = []
+        seen = set()
+        for src in prior_sources:
+            if not isinstance(src, dict):
+                continue
+            c_idx = src.get("chunk_index")
+            page = src.get("page", 1)
+            sim = float(src.get("similarity", 0.85) or 0.85)
+            key = (page, c_idx)
+            if key in seen:
+                continue
+            seen.add(key)
+            full_chunk = by_idx.get(int(c_idx)) if c_idx is not None else None
+            if full_chunk:
+                hydrated.append({
+                    "chunk_index": full_chunk["chunk_index"],
+                    "page": full_chunk["page"],
+                    "text": full_chunk["text"],
+                    "similarity": round(sim, 4),
+                    "score": round(sim, 4),
+                })
+            elif src.get("snippet") or src.get("text"):
+                hydrated.append({
+                    "chunk_index": c_idx if c_idx is not None else len(hydrated) + 1,
+                    "page": page,
+                    "text": str(src.get("text") or src.get("snippet") or ""),
+                    "similarity": round(sim, 4),
+                    "score": round(sim, 4),
+                })
+        return hydrated
+
+    @staticmethod
+    def _format_prior_as_list(prior_answer: str) -> str:
+        """Deterministic fallback that reformats a prior assistant answer into clean cited bullets."""
+        cleaned = normalize_clinical_symbols((prior_answer or "").strip())
+        if not cleaned:
+            return "The uploaded document does not contain enough information to answer this question."
+        lines = [ln.rstrip() for ln in cleaned.splitlines() if ln.strip()]
+        out_lines: List[str] = []
+        for raw_ln in lines:
+            stripped = raw_ln.strip()
+            # Skip generic preamble like "Based on the provided document excerpts..."
+            if stripped.lower().startswith("based on the provided document excerpts") and stripped.endswith(":"):
+                continue
+            leading = len(raw_ln) - len(raw_ln.lstrip(" "))
+            prefix = "  - " if leading >= 2 else "- "
+            body = re.sub(r"^(?:[-•*]|\d+[.)])\s+", "", stripped)
+            if body:
+                out_lines.append(f"{prefix}{body}")
+        return normalize_clinical_symbols("\n".join(out_lines) if out_lines else cleaned)
+
     def _generate_answer_with_llm(
         self,
         filename: str,
         question: str,
         retrieved_chunks: List[Dict[str, Any]],
         recent_history: Optional[List[Dict[str, Any]]] = None,
+        retrieval_query: Optional[str] = None,
+        transformation_target: Optional[str] = None,
     ) -> Tuple[str, str]:
         """
         Sends retrieved document excerpts and user question to the LLM with strict grounding rules.
         Returns (answer_text, engine_name).
         """
-        if not retrieved_chunks:
+        if not retrieved_chunks and not transformation_target:
             return (
                 "The uploaded document does not contain enough information to answer this question.",
                 "grounded_guard",
             )
 
-        context_blocks = []
-        for item in retrieved_chunks:
-            context_blocks.append(
-                f"[Excerpt {item['chunk_index']} | Page {item['page']}]\n{item['text']}"
-            )
+        context_blocks = [
+            f"[Excerpt {item['chunk_index']} | Page {item['page']}]\n{item['text']}"
+            for item in retrieved_chunks
+        ]
         context_str = "\n\n---\n\n".join(context_blocks)
+        history_str = self._format_history_window(recent_history)
 
-        history_str = ""
-        if recent_history:
-            turns = []
-            for msg in recent_history[-4:]:
-                role_label = "Clinician" if msg.get("role") == "user" else "Assistant"
-                turns.append(f"{role_label}: {str(msg.get('content', ''))[:400]}")
-            if turns:
-                history_str = "RECENT CONVERSATION:\n" + "\n".join(turns) + "\n\n"
-
-        user_prompt = (
-            f"UPLOADED DOCUMENT: {filename}\n\n"
-            f"PROVIDED DOCUMENT EXCERPTS:\n{context_str}\n\n"
-            f"{history_str}"
-            f"QUESTION:\n{question}\n\n"
-            "Remember: Answer ONLY from the PROVIDED DOCUMENT EXCERPTS above. "
-            "If the answer is not in the excerpts, explicitly say so without guessing."
-        )
+        if transformation_target:
+            user_prompt = (
+                f"UPLOADED DOCUMENT: {filename}\n\n"
+                f"PROVIDED DOCUMENT EXCERPTS:\n{context_str or '(Using verified excerpts from prior answer)'}\n\n"
+                f"PRIOR VERIFIED ASSISTANT RESPONSE:\n{transformation_target}\n\n"
+                f"USER FORMATTING REQUEST:\n{question}\n\n"
+                "Reformat or list the PRIOR VERIFIED ASSISTANT RESPONSE strictly preserving all clinical facts, "
+                "numerical values, and inline [Page N] citations. Use clean Markdown bullets and plain Unicode symbols."
+            )
+        else:
+            user_prompt = (
+                f"UPLOADED DOCUMENT: {filename}\n\n"
+                f"PROVIDED DOCUMENT EXCERPTS:\n{context_str}\n\n"
+                f"{history_str}"
+                f"QUESTION:\n{question}\n\n"
+                "Remember: Answer ONLY from the PROVIDED DOCUMENT EXCERPTS above (using RECENT CONVERSATION only to "
+                "resolve references). If the answer is not in the excerpts, explicitly say so without guessing."
+            )
 
         self._init_llm()
 
@@ -609,7 +1089,7 @@ class DocumentAnalyzerService:
                 )
                 text = (getattr(resp, "text", None) or "").strip()
                 if text:
-                    return text, f"gemini:{self._gemini_model}"
+                    return normalize_clinical_symbols(text), f"gemini:{self._gemini_model}"
             except Exception as exc:
                 logger.warning("Gemini generation failed in DocumentAnalyzer: %s", exc)
 
@@ -623,13 +1103,17 @@ class DocumentAnalyzerService:
                 ])
                 text = (getattr(resp, "content", None) or str(resp) or "").strip()
                 if text:
-                    return text, "openai:gpt-4o-mini"
+                    return normalize_clinical_symbols(text), "openai:gpt-4o-mini"
             except Exception as exc:
                 logger.warning("OpenAI generation failed in DocumentAnalyzer: %s", exc)
 
+        if transformation_target:
+            return self._format_prior_as_list(transformation_target), "extractive_reformat"
+
         # Deterministic extractive fallback when external LLM API is unavailable/offline
+        effective_query = retrieval_query or question
         best = retrieved_chunks[0]
-        kw_score = self._keyword_overlap_score(question, best["text"])
+        kw_score = self._keyword_overlap_score(effective_query, best["text"])
         if best["similarity"] < 0.25 and kw_score == 0.0:
             return (
                 "The uploaded document does not appear to contain information matching this question.",
@@ -646,7 +1130,7 @@ class DocumentAnalyzerService:
             "Live LLM synthesis is currently unavailable; here are the most relevant excerpts "
             "found directly in the uploaded document:\n\n" + "\n\n".join(bullets)
         )
-        return fallback_reply, "extractive_fallback"
+        return normalize_clinical_symbols(fallback_reply), "extractive_fallback"
 
     def ask_document(
         self,
@@ -654,9 +1138,11 @@ class DocumentAnalyzerService:
         document_id: str,
         user_id: int,
         question: str,
+        client_history: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """
-        Executes isolated retrieval + context-only Q&A and saves the turn to session history.
+        Executes isolated retrieval + context-only Q&A with conversational follow-up memory
+        and saves the turn to session history.
         """
         clean_question = (question or "").strip()
         if not clean_question:
@@ -672,29 +1158,109 @@ class DocumentAnalyzerService:
             except Exception:
                 existing_history = []
 
-        meta, retrieved = self.retrieve_relevant_chunks(
-            scope_id=scope_id,
-            document_id=document_id,
-            user_id=user_id,
-            query=clean_question,
+        # Server-side chat_history.json is authoritative; client_history is only used as a sanitized user-turn fallback
+        effective_history = (
+            existing_history
+            if existing_history
+            else self._sanitize_client_history(client_history)
         )
 
-        answer, engine = self._generate_answer_with_llm(
-            filename=meta["filename"],
-            question=clean_question,
-            retrieved_chunks=retrieved,
-            recent_history=existing_history,
-        )
+        intent, is_simplify = self._classify_followup_intent(clean_question, effective_history)
 
-        sources = [
-            {
-                "chunk_index": c["chunk_index"],
-                "page": c["page"],
-                "similarity": c["similarity"],
-                "snippet": (c["text"][:260] + "...") if len(c["text"]) > 260 else c["text"],
-            }
-            for c in retrieved[:4]
-        ]
+        last_assistant = self._get_last_substantive_assistant(effective_history)
+        prior_sources = (last_assistant.get("sources") or []) if last_assistant else []
+
+        if intent == "transform_prior" and last_assistant:
+            meta, _, _ = self._load_collection(scope_id, document_id, user_id)
+            hydrated_chunks = self._hydrate_chunks_by_sources(scope_id, document_id, user_id, prior_sources)
+            prior_text = str(last_assistant.get("content") or "")
+
+            if is_simplify:
+                from rag_simplify import get_simplifier_service
+
+                simplified, engine = get_simplifier_service().simplify(
+                    original_answer=prior_text,
+                    context_chunks=hydrated_chunks or prior_sources,
+                )
+                answer = normalize_clinical_symbols(simplified)
+            else:
+                answer, engine = self._generate_answer_with_llm(
+                    filename=meta["filename"],
+                    question=clean_question,
+                    retrieved_chunks=hydrated_chunks,
+                    recent_history=effective_history,
+                    transformation_target=prior_text,
+                )
+
+            if self._is_refusal_response(answer):
+                answer = self._format_prior_as_list(prior_text)
+                engine = "extractive_reformat"
+
+            sources = list(prior_sources) if prior_sources else [
+                {
+                    "chunk_index": c["chunk_index"],
+                    "page": c["page"],
+                    "similarity": c["similarity"],
+                    "snippet": (c["text"][:260] + "...") if len(c["text"]) > 260 else c["text"],
+                }
+                for c in hydrated_chunks
+            ]
+        else:
+            retrieval_query = (
+                self._contextualize_query(clean_question, effective_history)
+                if intent == "referential_followup"
+                else clean_question
+            )
+
+            meta, retrieved = self.retrieve_relevant_chunks(
+                scope_id=scope_id,
+                document_id=document_id,
+                user_id=user_id,
+                query=retrieval_query,
+            )
+
+            if intent == "referential_followup" and prior_sources:
+                hydrated_prior = self._hydrate_chunks_by_sources(scope_id, document_id, user_id, prior_sources)
+                existing_keys = {(c["page"], c["chunk_index"]) for c in retrieved}
+                for hc in hydrated_prior:
+                    if (hc["page"], hc["chunk_index"]) not in existing_keys:
+                        retrieved.append(hc)
+                        existing_keys.add((hc["page"], hc["chunk_index"]))
+
+            answer, engine = self._generate_answer_with_llm(
+                filename=meta["filename"],
+                question=clean_question,
+                retrieved_chunks=retrieved,
+                recent_history=effective_history,
+                retrieval_query=retrieval_query,
+            )
+
+            cited_pages = {int(p) for p in re.findall(r"\bPage\s+(\d+)\b", answer, flags=re.IGNORECASE)}
+            prioritized = [c for c in retrieved if int(c["page"]) in cited_pages]
+            remainder = [c for c in retrieved if int(c["page"]) not in cited_pages]
+            ordered = prioritized + remainder
+
+            seen_keys = set()
+            selected_chunks: List[Dict[str, Any]] = []
+            max_sources = max(4, len(prioritized))
+            for c in ordered:
+                key = (c["page"], c["chunk_index"])
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                selected_chunks.append(c)
+                if len(selected_chunks) >= max_sources:
+                    break
+
+            sources = [
+                {
+                    "chunk_index": c["chunk_index"],
+                    "page": c["page"],
+                    "similarity": c["similarity"],
+                    "snippet": (c["text"][:260] + "...") if len(c["text"]) > 260 else c["text"],
+                }
+                for c in selected_chunks
+            ]
 
         now_iso = datetime.now(timezone.utc).isoformat()
         existing_history.append({

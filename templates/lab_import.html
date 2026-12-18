@@ -1031,35 +1031,51 @@
         lastParsedData = data;
         document.getElementById('resultFilename').textContent = file.name;
         document.getElementById('statusBadgeContainer').innerHTML = '<span class="status-badge approved">Validated Successfully</span>';
-        
+
+        const importedFields = data.imported_fields || data.extracted_parameters || {};
+        const populatedCount = (data.imported_count !== undefined) ? data.imported_count : (data.populated_count || Object.keys(importedFields).length);
+        const missingList = Array.isArray(data.missing_fields) ? data.missing_fields : [];
+        const missingCount = (data.missing_count !== undefined) ? data.missing_count : missingList.length;
+
         let metaTxt = '';
         if (data.patient_id) metaTxt += 'Patient ID: ' + data.patient_id + ' | ';
         if (data.patient_name) metaTxt += 'Name: ' + data.patient_name + ' | ';
-        metaTxt += 'Populated: ' + (data.populated_count || 0) + ' / 23 | Missing: ' + (data.missing_count || 0);
+        metaTxt += 'Populated: ' + populatedCount + ' / ' + (data.total_canonical_count || 23) + ' | Missing: ' + missingCount;
         document.getElementById('patientMeta').textContent = metaTxt;
 
         let notesHtml = '';
-        if (data.warnings && data.warnings.length > 0) {
-          notesHtml = '<div style="background: #fef3c7; color: #92400e; padding: 10px; border-radius: 6px; margin-bottom: 12px;"><strong>Warnings:</strong><ul style="margin: 4px 0 0 16px;">';
-          data.warnings.forEach(w => notesHtml += '<li>' + w + '</li>');
+        const warningsList = data.warnings || [];
+        const rejectedEntries = Object.entries(data.rejected_fields || {});
+        if (warningsList.length > 0 || rejectedEntries.length > 0) {
+          notesHtml = '<div style="background: #fef3c7; color: #92400e; padding: 10px; border-radius: 6px; margin-bottom: 12px;"><strong>Notes / Rejected Fields:</strong><ul style="margin: 4px 0 0 16px;">';
+          warningsList.forEach(w => notesHtml += '<li>' + w + '</li>');
+          rejectedEntries.forEach(([fk, reason]) => notesHtml += '<li><strong>' + fk + ':</strong> ' + reason + '</li>');
           notesHtml += '</ul></div>';
         }
         document.getElementById('validationNotes').innerHTML = notesHtml;
 
         const tbody = document.getElementById('previewTableBody');
         tbody.innerHTML = '';
-        const params = data.extracted_parameters || {};
-        for (const [key, val] of Object.entries(params)) {
+        for (const [key, val] of Object.entries(importedFields)) {
           const row = document.createElement('tr');
-          const isMissing = (val === null || val === undefined);
           row.innerHTML = `
             <td><strong>${key}</strong></td>
-            <td>${isMissing ? '<em>Missing / Unspecified</em>' : val}</td>
+            <td>${val}</td>
             <td>Standard Medical Unit</td>
-            <td>${isMissing ? '<span style="color: #b45309; font-weight:700;">Missing</span>' : '<span style="color: #15803d; font-weight:700;">Valid</span>'}</td>
+            <td><span style="color: #15803d; font-weight:700;">Valid</span></td>
           `;
           tbody.appendChild(row);
         }
+        missingList.forEach(key => {
+          const row = document.createElement('tr');
+          row.innerHTML = `
+            <td><strong>${key}</strong></td>
+            <td><em>Missing / Unspecified</em></td>
+            <td>Standard Medical Unit</td>
+            <td><span style="color: #b45309; font-weight:700;">Missing</span></td>
+          `;
+          tbody.appendChild(row);
+        });
       })
       .catch(err => {
         document.getElementById('resultFilename').textContent = 'Upload Failed';
@@ -1070,14 +1086,19 @@
 
     // Transfer parsed file values into Tab 1 intake form
     function transferParsedValuesToIntake() {
-      if (!lastParsedData || !lastParsedData.extracted_parameters) {
+      const p = lastParsedData ? (lastParsedData.imported_fields || lastParsedData.extracted_parameters) : null;
+      if (!p) {
         alert("No parsed parameters available to transfer.");
         return;
       }
 
-      const p = lastParsedData.extracted_parameters;
       if (lastParsedData.patient_id) document.getElementById('patientId').value = lastParsedData.patient_id;
       if (lastParsedData.patient_name) document.getElementById('patientName').value = lastParsedData.patient_name;
+
+      const toBinaryOption = (v) => {
+        const s = String(v).trim().toLowerCase();
+        return (s === '1' || s === 'yes' || s === 'true' || s === 'present' || s === 'positive') ? '1' : '0';
+      };
 
       if (p['Age'] !== null && p['Age'] !== undefined) document.getElementById('inputAge').value = p['Age'];
       if (p['Sex']) document.getElementById('inputSex').value = p['Sex'];
@@ -1085,8 +1106,8 @@
       if (p['Region']) document.getElementById('inputRegion').value = p['Region'];
       if (p['Socioeconomic Status']) document.getElementById('inputSES').value = p['Socioeconomic Status'];
       if (p['Alcohol Use'] !== null && p['Alcohol Use'] !== undefined) {
-        const alc = String(p['Alcohol Use']);
-        document.getElementById('inputAlcohol').value = (alc === '1' || alc.toLowerCase() === 'yes' || alc.toLowerCase() === 'true') ? 'Yes' : 'No';
+        const alc = String(p['Alcohol Use']).toLowerCase();
+        document.getElementById('inputAlcohol').value = (alc === '1' || alc === 'yes' || alc === 'true') ? 'Yes' : 'No';
       }
 
       if (p['Ceruloplasmin Level'] !== null && p['Ceruloplasmin Level'] !== undefined) document.getElementById('inputCeruloplasmin').value = p['Ceruloplasmin Level'];
@@ -1102,12 +1123,12 @@
       if (p['Prothrombin Time / INR'] !== null && p['Prothrombin Time / INR'] !== undefined) document.getElementById('inputProthrombin').value = p['Prothrombin Time / INR'];
       if (p['Gamma-Glutamyl Transferase (GGT)'] !== null && p['Gamma-Glutamyl Transferase (GGT)'] !== undefined) document.getElementById('inputGGT').value = p['Gamma-Glutamyl Transferase (GGT)'];
 
-      if (p['Kayser-Fleischer Rings'] !== null && p['Kayser-Fleischer Rings'] !== undefined) document.getElementById('inputKFR').value = p['Kayser-Fleischer Rings'];
+      if (p['Kayser-Fleischer Rings'] !== null && p['Kayser-Fleischer Rings'] !== undefined) document.getElementById('inputKFR').value = toBinaryOption(p['Kayser-Fleischer Rings']);
       if (p['Neurological Symptoms Score'] !== null && p['Neurological Symptoms Score'] !== undefined) document.getElementById('inputNeurological').value = p['Neurological Symptoms Score'];
-      if (p['Psychiatric Symptoms'] !== null && p['Psychiatric Symptoms'] !== undefined) document.getElementById('inputPsychiatric').value = p['Psychiatric Symptoms'];
+      if (p['Psychiatric Symptoms'] !== null && p['Psychiatric Symptoms'] !== undefined) document.getElementById('inputPsychiatric').value = toBinaryOption(p['Psychiatric Symptoms']);
       if (p['Cognitive Function Score'] !== null && p['Cognitive Function Score'] !== undefined) document.getElementById('inputCognitive').value = p['Cognitive Function Score'];
-      if (p['Family History'] !== null && p['Family History'] !== undefined) document.getElementById('inputFamilyHistory').value = p['Family History'];
-      if (p['ATB7B Gene Mutation'] !== null && p['ATB7B Gene Mutation'] !== undefined) document.getElementById('inputGeneMutation').value = p['ATB7B Gene Mutation'];
+      if (p['Family History'] !== null && p['Family History'] !== undefined) document.getElementById('inputFamilyHistory').value = toBinaryOption(p['Family History']);
+      if (p['ATB7B Gene Mutation'] !== null && p['ATB7B Gene Mutation'] !== undefined) document.getElementById('inputGeneMutation').value = toBinaryOption(p['ATB7B Gene Mutation']);
 
       switchLabTab('intake');
 

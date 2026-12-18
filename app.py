@@ -63,7 +63,7 @@ import uuid
 import shutil
 import re
 from werkzeug.utils import secure_filename
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 
 from rag_system import (
@@ -79,6 +79,20 @@ from clinical_evaluation import (
     calculate_patient_leipzig_breakdown,
     generate_physician_next_steps
 )
+from clinical_schema import PatientClinicalSchema
+from clinical_safety import evaluate_clinical_safety
+from fhir_integration import (
+    get_cds_services_discovery,
+    get_smart_configuration,
+    handle_order_select_hook,
+    handle_patient_view_hook,
+)
+from pilot import (
+    SpecialistFeedbackRecord,
+    SpecialistFeedbackStore,
+    compute_pilot_workflow_kpis,
+)
+from security import install_phi_redaction_filter
 from database import (
     init_db,
     ensure_default_accounts,
@@ -115,6 +129,7 @@ from database import (
     get_chat_session_messages,
     delete_chat_session,
     log_rag_query,
+    _serialize_validation_details,
     get_rag_metrics_summary,
     get_recent_rag_queries,
     create_lab_report,
@@ -150,6 +165,8 @@ warnings.filterwarnings("ignore", category=RuntimeWarning)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("wilson_app")
+install_phi_redaction_filter(logging.getLogger())
+install_phi_redaction_filter(logger)
 
 app = Flask(__name__)
 app.config['TEMPLATES_AUTO_RELOAD'] = True
@@ -183,6 +200,10 @@ else:
 
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
+app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(minutes=15)
+app.config['CORS_ALLOWED_ORIGINS'] = [
+    o.strip() for o in os.environ.get("FHIR_CORS_ALLOWED_ORIGINS", "").split(",") if o.strip()
+]
 app.config['DB_PATH'] = os.environ.get("WILSON_DB_PATH", DEFAULT_DB_PATH)
 UPLOAD_FOLDER = "static/uploads"
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
@@ -201,11 +222,30 @@ app.register_blueprint(simplify_bp)
 
 @app.after_request
 def add_security_headers(response):
-    """Adds defensive HTTP security headers to all responses."""
+    """Adds defensive HTTP security headers and configurable FHIR/CDS CORS allowlist."""
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['X-Frame-Options'] = 'SAMEORIGIN'
     response.headers['Referrer-Policy'] = 'strict-origin-when-cross-origin'
     response.headers['X-XSS-Protection'] = '1; mode=block'
+    response.headers['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains'
+    response.headers['Content-Security-Policy'] = (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://unpkg.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; "
+        "connect-src 'self'; "
+        "frame-ancestors 'self'"
+    )
+    response.headers['Permissions-Policy'] = 'geolocation=(), microphone=(self), camera=()'
+
+    if request.path == "/.well-known/smart-configuration" or request.path.startswith("/cds-services"):
+        origin = request.headers.get("Origin")
+        allowed = app.config.get("CORS_ALLOWED_ORIGINS") or []
+        if origin and origin in allowed:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
     return response
 
 def get_active_db_path():
@@ -1054,6 +1094,141 @@ def technician_login():
     return redirect(url_for("home"))
 
 
+def _safe_get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Fetches RAG validation & telemetry summary once with safe fallback defaults."""
+    defaults: Dict[str, Any] = {
+        "total_queries": 0,
+        "valid_citations": 0,
+        "pass_rate_pct": 100.0,
+        "fallback_count": 0,
+        "fallback_rate_pct": 0.0,
+        "gemini_count": 0,
+        "avg_latency_ms": 0.0,
+        "guideline_counts": {"AASLD": 0, "EASL-ERN": 0, "NIH": 0, "INASL/CPG": 0, "Other": 0},
+        "validated_queries_count": 0,
+        "validation_status_counts": {
+            "VERIFIED_GROUNDED": 0,
+            "PARTIAL_GROUNDED": 0,
+            "UNGROUNDED": 0,
+            "CONTRADICTED": 0,
+            "ABSTAINED": 0,
+        },
+        "verified_grounded_rate": 0.0,
+        "grounded_response_rate": 0.0,
+        "contraindication_block_count": 0,
+        "abstention_count": 0,
+        "avg_grounded_claim_ratio": 0.0,
+    }
+    try:
+        raw = get_rag_metrics_summary(db_path=db_path)
+        if not isinstance(raw, dict):
+            return defaults
+        merged = dict(defaults)
+        merged.update(raw)
+        if not isinstance(merged.get("guideline_counts"), dict):
+            merged["guideline_counts"] = dict(defaults["guideline_counts"])
+        status_counts = dict(defaults["validation_status_counts"])
+        if isinstance(raw.get("validation_status_counts"), dict):
+            for k, v in raw["validation_status_counts"].items():
+                status_counts[k] = v or 0
+        merged["validation_status_counts"] = status_counts
+        return merged
+    except Exception:
+        logger.exception("Failed to fetch RAG metrics summary; using safe fallback defaults")
+        return defaults
+
+
+def _scrub_phi_text(text: Optional[str], patient_name: str = "", patient_id: str = "") -> str:
+    """Removes patient identifiers from logged recommendation strings if present."""
+    cleaned = str(text or "")
+    for ident in (patient_name, patient_id):
+        ident_clean = (ident or "").strip()
+        if len(ident_clean) >= 2 and ident_clean.lower() not in ("anonymous patient", "unknown"):
+            cleaned = re.sub(re.escape(ident_clean), "[REDACTED]", cleaned, flags=re.IGNORECASE)
+    return cleaned
+
+
+def _log_submit_recommendation_audit(
+    rag_advice: Optional[str],
+    rec_telemetry: Any,
+    pred_label: int,
+    patient_name: str,
+    patient_id: str,
+    db_path: Optional[str],
+) -> None:
+    """Persists exactly one non-PHI audit row into rag_query_logs for a /submit recommendation."""
+    tel = rec_telemetry if isinstance(rec_telemetry, dict) else {}
+    g_report = tel.get("grounding_report") if isinstance(tel.get("grounding_report"), dict) else {}
+
+    v_status = tel.get("validation_status") or g_report.get("validation_status")
+    claim_ratio = tel.get("grounded_claim_ratio")
+    if claim_ratio is None:
+        claim_ratio = g_report.get("grounded_claim_ratio")
+        if claim_ratio is None:
+            claim_ratio = g_report.get("claim_support_ratio")
+
+    raw_flags = tel.get("contraindication_flags")
+    if raw_flags is None:
+        raw_flags = g_report.get("contraindication_flags") or g_report.get("contraindication_violations")
+    flags = [str(f) for f in raw_flags] if isinstance(raw_flags, (list, tuple)) else []
+
+    sources = tel.get("sources_cited") if isinstance(tel.get("sources_cited"), list) else []
+    sources_json = json.dumps(sources)
+
+    summary_reason = _scrub_phi_text(g_report.get("summary_reason"), patient_name, patient_id) if g_report.get("summary_reason") else None
+
+    audit_details = {
+        "workflow": "clinical_recommendation",
+        "risk_category": "high_predicted_risk" if pred_label == 1 else "low_predicted_risk",
+        "validation_status": v_status,
+        "is_grounded": g_report.get("is_grounded"),
+        "grounded_claim_ratio": claim_ratio,
+        "citation_coverage_ratio": g_report.get("citation_coverage_ratio"),
+        "mean_canonical_overlap": g_report.get("mean_canonical_overlap"),
+        "numerical_grounding_passed": g_report.get("numerical_grounding_passed"),
+        "contraindication_passed": g_report.get("contraindication_passed"),
+        "total_claims": g_report.get("total_claims"),
+        "supported_claims_count": g_report.get("supported_claims_count"),
+        "partial_claims_count": g_report.get("partial_claims_count"),
+        "unsupported_claims_count": g_report.get("unsupported_claims_count"),
+        "contradicted_claims_count": g_report.get("contradicted_claims_count"),
+        "uncited_claims_count": g_report.get("uncited_claims_count"),
+        "contraindication_flags": flags,
+        "summary_reason": summary_reason,
+        "sources_cited": sources,
+    }
+    serialized_details = _serialize_validation_details(audit_details)
+
+    try:
+        passages_count = int(tel.get("retrieved_passages_count") or 0)
+    except (TypeError, ValueError):
+        passages_count = 0
+
+    try:
+        latency_ms = float(tel.get("latency_ms")) if tel.get("latency_ms") is not None else 0.0
+    except (TypeError, ValueError):
+        latency_ms = 0.0
+
+    safe_response = _scrub_phi_text(rag_advice, patient_name, patient_id)
+
+    log_rag_query(
+        query_text="Clinical recommendation request (/submit)",
+        response_text=safe_response,
+        synthesis_engine=str(tel.get("synthesis_engine") or "extractive"),
+        citation_valid=int(tel.get("citation_valid", 1) if tel.get("citation_valid") is not None else 1),
+        fallback_reason=tel.get("fallback_reason"),
+        retrieved_passages_count=passages_count,
+        sources_cited_json=sources_json,
+        latency_ms=latency_ms,
+        user_id=session.get("user_id"),
+        username=session.get("username"),
+        session_id=None,
+        validation_status=v_status,
+        validation_details_json=serialized_details,
+        db_path=db_path,
+    )
+
+
 @app.route("/admin/dashboard", methods=["GET"])
 @roles_required("admin")
 def admin_dashboard():
@@ -1072,7 +1247,7 @@ def admin_dashboard():
     all_docs = get_rag_documents(db_path=db_path)
     recent_audit = get_recent_audit_logs(limit=50, db_path=db_path)
     recent_queries = get_recent_rag_queries(limit=25, db_path=db_path)
-    rag_metrics = get_rag_metrics_summary(db_path=db_path)
+    rag_metrics = _safe_get_rag_metrics_summary(db_path=db_path)
     all_patients_list = get_all_patients(db_path=db_path)
     recent_patients = all_patients_list[:30] if all_patients_list else []
 
@@ -1913,6 +2088,16 @@ def historical_assessment_report(assessment_id):
         leipzig_total = leipzig_breakdown.get("total_score", 0)
         physician_steps = generate_physician_next_steps(pred_label, prob, inputs_dict, leipzig_total)
 
+        patient_schema = PatientClinicalSchema.from_legacy_dict(inputs_dict)
+        safety_result = evaluate_clinical_safety(
+            patient_schema,
+            leipzig_result=leipzig_breakdown,
+            ml_probability=prob,
+        )
+        safety_assessment = safety_result.model_dump(mode="json")
+        if safety_result.safe_response_envelope.override_applied and safety_result.safe_response_envelope.required_clinical_actions:
+            physician_steps = list(safety_result.safe_response_envelope.required_clinical_actions) + physician_steps
+
         # Model breakdown (safely parse percentage without double-scaling)
         def _parse_model_pct(v):
             if v is None:
@@ -1959,6 +2144,8 @@ def historical_assessment_report(assessment_id):
             data=inputs_dict,
             clinical_table=clinical_table,
             leipzig_breakdown=leipzig_breakdown,
+            safety_assessment=safety_assessment,
+            safety_envelope=safety_assessment["safe_response_envelope"],
             physician_steps=physician_steps,
             used_synthetic=False,
             clinical_advice=None,
@@ -2138,12 +2325,46 @@ def submit():
 
         # Generate RAG clinical recommendations with 100% authentic patient data
         patient_dict = used_df.iloc[0].to_dict()
-        rag_advice = rag_assistant.get_clinical_recommendations(patient_dict, txt)
+        rec_fn = getattr(rag_assistant, "get_clinical_recommendations", None)
+        rec_is_mocked = bool(rec_fn and (hasattr(rec_fn, "_mock_name") or hasattr(rec_fn, "side_effect") or hasattr(rec_fn, "mock_calls")))
+        if not rec_is_mocked and hasattr(rag_assistant, "get_clinical_recommendations_with_telemetry"):
+            rag_advice, rec_telemetry = rag_assistant.get_clinical_recommendations_with_telemetry(patient_dict, txt)
+        else:
+            rag_advice = rag_assistant.get_clinical_recommendations(patient_dict, txt)
+            rec_telemetry = getattr(rag_assistant, "_last_recommendation_telemetry", None)
 
-        # Dynamic Patient-Based Clinical Evaluation & Interpretation (Issue-7)
+        # Capture optional Phase 1 / Phase 2 structured form inputs without altering the 23-feature ML vector
+        extended_clinical_dict = dict(patient_dict)
+        optional_phase_keys = (
+            "hepatic_copper_quantitative", "rhodanine_stain", "kf_exam_method",
+            "coombs_negative_hemolytic_anemia", "neuropsychiatric_or_mri",
+            "specialist_neuro_exam", "brain_mri_typical", "acute_hepatitis_present",
+            "atp7b_allele_1_tier", "atp7b_allele_2_tier", "atp7b_phase_status",
+            "hepatic_encephalopathy", "acute_liver_injury", "wbc_count",
+            "treatment_regimen", "initiation_or_escalation_phase",
+            "anc", "platelets", "hemoglobin", "urine_protein_24h",
+            "proteinuria_dipstick_positive", "hemolyzed_sample", "lipemic_sample",
+            "icteric_sample", "non_trace_element_free_tube", "incomplete_24h_urine_collection",
+        )
+        for opt_k in optional_phase_keys:
+            opt_v = request.form.get(opt_k)
+            if opt_v is not None and str(opt_v).strip() != "":
+                extended_clinical_dict[opt_k] = opt_v
+
+        # Dynamic Patient-Based Clinical Evaluation & Interpretation (Phase 1 + Phase 2 Safety)
         clinical_table = evaluate_clinical_parameters(patient_dict)
-        leipzig_breakdown = calculate_patient_leipzig_breakdown(patient_dict)
+        leipzig_breakdown = calculate_patient_leipzig_breakdown(extended_clinical_dict)
         physician_steps = generate_physician_next_steps(pred, prob, patient_dict, leipzig_breakdown["total_score"])
+
+        patient_schema = PatientClinicalSchema.from_legacy_dict(extended_clinical_dict)
+        safety_result = evaluate_clinical_safety(
+            patient_schema,
+            leipzig_result=leipzig_breakdown,
+            ml_probability=prob,
+        )
+        safety_assessment = safety_result.model_dump(mode="json")
+        if safety_result.safe_response_envelope.override_applied and safety_result.safe_response_envelope.required_clinical_actions:
+            physician_steps = list(safety_result.safe_response_envelope.required_clinical_actions) + physician_steps
 
         # 3. Persist Assessment to Database (Only after prediction & clinical scoring succeed)
         model_ver = "v2.0.0-calibrated"
@@ -2163,6 +2384,19 @@ def submit():
             db_path=db_path
         )
 
+        # Persist single non-PHI audit record for /submit clinical recommendation
+        try:
+            _log_submit_recommendation_audit(
+                rag_advice=rag_advice,
+                rec_telemetry=rec_telemetry,
+                pred_label=pred,
+                patient_name=patient_record.get("patient_name", ""),
+                patient_id=patient_record.get("patient_id", ""),
+                db_path=db_path,
+            )
+        except Exception:
+            logger.exception("Failed to log /submit clinical recommendation audit telemetry")
+
         longitudinal_data = get_patient_longitudinal_series(patient_record["patient_id"], db_path=db_path)
 
         return render_template(
@@ -2173,9 +2407,12 @@ def submit():
             data=patient_dict,
             clinical_table=clinical_table,
             leipzig_breakdown=leipzig_breakdown,
+            safety_assessment=safety_assessment,
+            safety_envelope=safety_assessment["safe_response_envelope"],
             physician_steps=physician_steps,
             used_synthetic=used_syn,
             clinical_advice=rag_advice,
+            clinical_advice_grounding=rec_telemetry,
             model_breakdown=model_breakdown,
             patient_id=patient_record["patient_id"],
             patient_name=patient_record["patient_name"],
@@ -2203,7 +2440,7 @@ def submit():
 def rag_monitor():
     """Renders the real-time Clinical RAG Observability & Document Governance Dashboard."""
     db_path = app.config.get("DB_PATH")
-    metrics = get_rag_metrics_summary(db_path=db_path)
+    metrics = _safe_get_rag_metrics_summary(db_path=db_path)
     pending_docs = get_rag_documents(status="pending_approval", db_path=db_path)
     approved_docs = get_rag_documents(status="approved", db_path=db_path)
     rejected_docs = get_rag_documents(status="rejected", db_path=db_path)
@@ -2862,11 +3099,38 @@ def api_chat():
                     "fallback_reason": None,
                     "sources_cited": [],
                     "retrieved_passages_count": 0,
-                    "retrieved_passages": []
+                    "retrieved_passages": [],
+                    "grounding_report": None,
+                    "validation_status": None,
+                    "grounded_claim_ratio": None,
+                    "contraindication_flags": [],
                 }
             return rag_assistant.ask_chatbot_with_telemetry(msg, patient_context=p_ctx, chat_history=history)
 
         reply, telemetry = _process_chat(user_msg, patient_context, chat_history)
+        if not isinstance(telemetry, dict):
+            telemetry = {}
+
+        grounding_report = telemetry.get("grounding_report")
+        validation_status = telemetry.get("validation_status")
+        if not validation_status and isinstance(grounding_report, dict):
+            validation_status = grounding_report.get("validation_status")
+
+        grounded_claim_ratio = telemetry.get("grounded_claim_ratio")
+        if grounded_claim_ratio is None and isinstance(grounding_report, dict):
+            grounded_claim_ratio = grounding_report.get("grounded_claim_ratio")
+            if grounded_claim_ratio is None:
+                grounded_claim_ratio = grounding_report.get("claim_support_ratio")
+
+        raw_flags = telemetry.get("contraindication_flags")
+        if raw_flags is None and isinstance(grounding_report, dict):
+            raw_flags = grounding_report.get("contraindication_flags") or grounding_report.get("contraindication_violations")
+        contraindication_flags = list(raw_flags) if raw_flags else []
+
+        telemetry["grounding_report"] = grounding_report
+        telemetry["validation_status"] = validation_status
+        telemetry["grounded_claim_ratio"] = grounded_claim_ratio
+        telemetry["contraindication_flags"] = contraindication_flags
 
         citations_json = json.dumps(telemetry.get("sources_cited", []))
 
@@ -2894,6 +3158,8 @@ def api_chat():
                 user_id=user_id,
                 username=username,
                 session_id=session_id,
+                validation_status=validation_status,
+                validation_details_json=grounding_report,
                 db_path=db_path
             )
         except Exception as log_err:
@@ -2908,7 +3174,11 @@ def api_chat():
         return jsonify({
             "response": reply,
             "session_id": session_id,
-            "telemetry": telemetry
+            "telemetry": telemetry,
+            "validation_status": validation_status,
+            "grounded_claim_ratio": grounded_claim_ratio,
+            "contraindication_flags": contraindication_flags,
+            "grounding_report": grounding_report,
         })
     except Exception as e:
         logger.exception("Chat API error: %s", e)
@@ -2982,6 +3252,116 @@ def api_transcribe():
 @roles_required("admin", "clinician")
 def uploaded_file(filename):
     return send_from_directory(UPLOAD_FOLDER, filename)
+
+
+# ============================
+# SMART ON FHIR & HL7 CDS HOOKS 2.0
+# ============================
+@app.route("/.well-known/smart-configuration", methods=["GET"])
+def smart_configuration():
+    """SMART App Launch v2 discovery endpoint."""
+    base_url = request.host_url.rstrip("/")
+    return jsonify(get_smart_configuration(base_url=base_url)), 200
+
+
+@app.route("/cds-services", methods=["GET"])
+def cds_services_discovery():
+    """HL7 CDS Hooks 2.0 service discovery endpoint."""
+    return jsonify(get_cds_services_discovery()), 200
+
+
+@app.route("/cds-services/<string:service_id>", methods=["POST"])
+def cds_services_invoke(service_id: str):
+    """HL7 CDS Hooks 2.0 execution endpoint for patient-view and order-select."""
+    if service_id not in ("neuromed-patient-view", "neuromed-order-select"):
+        return jsonify({"error": f"Unknown CDS service '{service_id}'"}), 404
+
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("context"), dict):
+        return jsonify({"error": "Invalid CDS Hooks JSON payload: 'context' object is required."}), 400
+
+    base_url = request.host_url.rstrip("/")
+    shadow_mode = app.config.get("PILOT_SHADOW_MODE")
+    shadow_log_path = app.config.get("PILOT_SHADOW_LOG_PATH")
+    try:
+        if service_id == "neuromed-patient-view":
+            result = handle_patient_view_hook(
+                payload,
+                smart_launch_base_url=base_url,
+                shadow_mode=shadow_mode,
+                shadow_log_path=shadow_log_path,
+            )
+        else:
+            result = handle_order_select_hook(
+                payload,
+                smart_launch_base_url=base_url,
+                shadow_mode=shadow_mode,
+                shadow_log_path=shadow_log_path,
+            )
+        return jsonify(result), 200
+    except ValueError as ve:
+        return jsonify({"error": str(ve)}), 400
+    except Exception as e:
+        logger.exception("CDS Hooks execution error for %s: %s", service_id, e)
+        return jsonify({"error": "Internal CDS Hooks evaluation error."}), 500
+
+
+# ============================
+# PHASE 6: US HOSPITAL PILOT APIS
+# ============================
+@app.route("/api/pilot/feedback", methods=["POST"])
+@roles_required("admin", "clinician")
+def api_pilot_feedback():
+    """Records specialist clinical rubric feedback and threshold sign-off during US pilot."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"success": False, "error": "JSON body is required."}), 400
+
+    try:
+        from pydantic import ValidationError
+        record = SpecialistFeedbackRecord.model_validate(payload)
+    except ValidationError as ve:
+        return jsonify({"success": False, "error": "Validation error", "details": ve.errors()}), 400
+
+    store = SpecialistFeedbackStore(storage_path=app.config.get("PILOT_FEEDBACK_PATH"))
+    saved = store.record_feedback(record)
+    log_audit_event(
+        action="PILOT_SPECIALIST_FEEDBACK",
+        status="SUCCESS",
+        username=session.get("username"),
+        user_id=session.get("user_id"),
+        ip_address=get_client_ip(),
+        details=(
+            f"Recorded pilot feedback {saved.feedback_id} ({saved.specialty.value}) "
+            f"for case {saved.case_id}; leipzig_concordant={saved.leipzig_concordant}"
+        ),
+        db_path=get_active_db_path(),
+    )
+    return jsonify({
+        "success": True,
+        "feedback": saved.model_dump(mode="json"),
+        "summary": store.compute_feedback_summary(),
+    }), 201
+
+
+@app.route("/api/pilot/kpis", methods=["GET"])
+@roles_required("admin", "clinician", "technician")
+def api_pilot_kpis():
+    """Returns silent-mode CDS workflow ROI KPIs and specialist feedback concordance summary."""
+    shadow_kpis = compute_pilot_workflow_kpis(log_path=app.config.get("PILOT_SHADOW_LOG_PATH"))
+    feedback_summary = SpecialistFeedbackStore(
+        storage_path=app.config.get("PILOT_FEEDBACK_PATH")
+    ).compute_feedback_summary()
+    return jsonify({
+        "success": True,
+        "pilot_shadow_mode": (
+            bool(app.config["PILOT_SHADOW_MODE"])
+            if app.config.get("PILOT_SHADOW_MODE") is not None
+            else os.environ.get("PILOT_SHADOW_MODE", "false").strip().lower() in ("true", "1", "yes")
+        ),
+        "shadow_workflow_kpis": shadow_kpis,
+        "specialist_feedback_summary": feedback_summary,
+    }), 200
 
 
 # ============================

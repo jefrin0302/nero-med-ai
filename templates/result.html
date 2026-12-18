@@ -528,6 +528,29 @@
         </div>
         {% endif %}
 
+        {% if safety_envelope and safety_envelope.mandatory_escalation_banner %}
+        <div class="safety-override-banner"
+          style="background: #fef2f2; border: 1px solid #fecaca; border-left: 5px solid #dc2626; color: #991b1b; padding: 12px 16px; margin-top: 12px; margin-bottom: 12px; border-radius: 6px; font-size: 13px; line-height: 1.5;">
+          <i data-lucide="shield-alert"></i> <strong>{{ safety_envelope.effective_risk_tier }}:</strong>
+          {{ safety_envelope.mandatory_escalation_banner }}
+          {% if safety_envelope.override_reason %}
+          <div style="margin-top: 4px; font-size: 12px;"><em>{{ safety_envelope.override_reason }}</em></div>
+          {% endif %}
+        </div>
+        {% endif %}
+
+        {% if safety_assessment and safety_assessment.alerts %}
+        <div class="safety-alerts-box"
+          style="background: #fffbeb; border: 1px solid #fde68a; border-left: 4px solid #d97706; padding: 10px 14px; margin-top: 10px; margin-bottom: 12px; border-radius: 6px; font-size: 12px; line-height: 1.5; color: #92400e;">
+          <strong><i data-lucide="alert-triangle"></i> Clinical Safety Alerts ({{ safety_assessment.alerts | length }}):</strong>
+          <ul style="margin: 6px 0 0 18px; padding: 0;">
+            {% for alert in safety_assessment.alerts[:5] %}
+            <li><strong>[{{ alert.severity }}] {{ alert.title }}:</strong> {{ alert.message }}</li>
+            {% endfor %}
+          </ul>
+        </div>
+        {% endif %}
+
         <div
           style="background: var(--table-stripe); border-left: 4px solid var(--primary); padding: 10px 14px; margin-top: 12px; margin-bottom: 12px; border-radius: 4px; font-size: 12px; color: var(--text-main); line-height: 1.5;">
           <i data-lucide="info"></i> <strong>Clinical Distinction &amp; Boundary:</strong> This probability represents
@@ -703,6 +726,76 @@
           Evidence-based guidance retrieved from Wilson's Disease Clinical Guidelines (AASLD / EASL) via LangChain +
           ChromaDB vector retrieval.
         </p>
+
+        {% if clinical_advice_grounding %}
+        {% set cg = clinical_advice_grounding %}
+        {% set cg_status = cg.get('validation_status') or 'UNAVAILABLE' %}
+        {% set cg_report = cg.get('grounding_report') or {} %}
+        {% set cg_ratio = cg.get('grounded_claim_ratio') %}
+        {% set cg_total = cg_report.get('total_claims', 0) or 0 %}
+        {% set cg_sup = cg_report.get('supported_claims_count', 0) or 0 %}
+        {% set cg_unsup = (cg_report.get('unsupported_claims_count', 0) or 0) + (cg_report.get('partial_claims_count', 0) or 0) + (cg_report.get('contradicted_claims_count', 0) or 0) %}
+        {% set cg_flags = cg.get('contraindication_flags') or [] %}
+        {% set cg_sources = cg.get('sources_cited') or [] %}
+        <div id="clinical-advice-grounding-panel" style="background: var(--table-stripe); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 14px 16px; margin-bottom: 16px; font-size: 13px;">
+          <div style="display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px;">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <strong style="color: var(--dark);">Validation Status:</strong>
+              {% if cg_status == 'VERIFIED_GROUNDED' %}
+              <span style="background: #dcfce7; color: #15803d; border: 1px solid #bbf7d0; padding: 3px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;">Verified Grounded</span>
+              {% elif cg_status == 'PARTIAL_GROUNDED' %}
+              <span style="background: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; padding: 3px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;">Partially Grounded (Unverified Claims Stripped)</span>
+              {% elif cg_status == 'UNGROUNDED' %}
+              <span style="background: #fef3c7; color: #b45309; border: 1px solid #fde68a; padding: 3px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;">Ungrounded Fallback</span>
+              {% elif cg_status == 'CONTRADICTED' %}
+              <span style="background: #fee2e2; color: #b91c1c; border: 1px solid #fecaca; padding: 3px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;">Safety Guardrail Blocked</span>
+              {% elif cg_status == 'ABSTAINED' %}
+              <span style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; padding: 3px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;">Safe Abstention</span>
+              {% else %}
+              <span style="background: #f1f5f9; color: #475569; border: 1px solid #cbd5e1; padding: 3px 10px; border-radius: 9999px; font-size: 11.5px; font-weight: 700;">{{ cg_status }}</span>
+              {% endif %}
+            </div>
+            <div style="color: var(--text-muted); font-size: 12.5px;">
+              <strong>Grounded Claim Ratio:</strong>
+              {% if cg_ratio is not none and cg_total > 0 %}{{ (cg_ratio * 100)|round(1) }}%{% else %}N/A{% endif %}
+              &nbsp;|&nbsp;
+              <strong>Claims:</strong> {{ cg_sup }} verified / {{ cg_unsup }} unsupported ({{ cg_total }} total)
+            </div>
+          </div>
+
+          {% if cg_flags or cg_status == 'CONTRADICTED' %}
+          <div style="margin-top: 10px; padding: 10px 12px; background: #fef2f2; border: 1px solid #fecaca; border-radius: 6px; color: #991b1b; font-size: 12.5px;">
+            <strong>Clinical Safety Alert (Contraindication Guardrail Triggered):</strong>
+            {% if cg_flags %}
+            <ul style="margin: 6px 0 0 18px; padding: 0;">
+              {% for flag in cg_flags %}
+              <li>{{ flag }}</li>
+              {% endfor %}
+            </ul>
+            {% else %}
+            <span>Potentially unsafe guidance was blocked by the Wilson disease clinical safety gate.</span>
+            {% endif %}
+          </div>
+          {% endif %}
+
+          {% if cg_status in ('ABSTAINED', 'UNGROUNDED') %}
+          <div style="margin-top: 10px; padding: 10px 12px; background: #fffbeb; border: 1px solid #fde68a; border-radius: 6px; color: #92400e; font-size: 12.5px;">
+            <strong>Evidence Limitation Notice:</strong> Retrieved guideline passages did not establish full claim-level grounding for automated synthesis. Please review the primary AASLD and EASL-ERN clinical practice guidelines directly.
+          </div>
+          {% endif %}
+
+          {% if cg_sources %}
+          <div style="margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px;">
+            <strong style="color: var(--dark);">Cited Clinical Sources:</strong>
+            {% for src in cg_sources %}
+            <span style="background: var(--card-bg); border: 1px solid var(--border); border-radius: 4px; padding: 2px 8px; color: var(--text-main);">
+              {{ src.get('source', 'Guideline') }}{% if src.get('page') is not none %}, p. {{ src.get('page') }}{% endif %}
+            </span>
+            {% endfor %}
+          </div>
+          {% endif %}
+        </div>
+        {% endif %}
 
         <div
           style="background: var(--card-bg); padding: 20px; border-radius: var(--radius-md); border: 1px solid var(--border); font-size: 14px; line-height: 1.7; color: var(--dark); overflow-x: auto;">

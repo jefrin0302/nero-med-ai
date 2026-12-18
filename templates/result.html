@@ -1306,6 +1306,9 @@
     <!-- QUICK QUESTION SUGGESTION CHIPS -->
     <div
       style="background: var(--table-stripe); padding: 10px 14px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; overflow-x: auto; white-space: nowrap;">
+      <span onclick="sendQuickChip('Summarize this patient report and highlight high or abnormal values')"
+        style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
+          data-lucide="file-text" style="width: 12px; height: 12px;"></i> Patient Report Summary</span>
       <span onclick="sendQuickChip('Dietary Copper Restrictions (EASL Consensus)')"
         style="font-size: 11px; background: var(--card-bg); border: 1px solid var(--border); padding: 5px 12px; border-radius: 14px; cursor: pointer; color: var(--primary); font-weight: 700; box-shadow: var(--shadow-sm);"><i
           data-lucide="utensils" style="width: 12px; height: 12px;"></i> Dietary Copper Restrictions (EASL)</span>
@@ -1418,10 +1421,17 @@
 
     // Contextual Patient Report Data for RAG Chatbot
     window.CURRENT_PATIENT_REPORT = {
-      prediction: "{{ prediction_text }}",
-      probability: {{ (probability * 100) | round(1) }},
-      data: {{ data | tojson }},
-      model_breakdown: {{ model_breakdown | tojson if model_breakdown else {} }}
+      "patient_id": {{ patient_id | tojson if patient_id is defined else 'null' }},
+      "patient_name": {{ patient_name | tojson if patient_name is defined else 'null' }},
+      "assessment_id": {{ assessment_id | tojson if assessment_id is defined else 'null' }},
+      "assessment_date": {{ assessment_date | tojson if assessment_date is defined else 'null' }},
+      "prediction": {{ prediction_text | tojson }},
+      "probability": {{ (probability * 100) | round(1) }},
+      "data": {{ data | tojson }},
+      "model_breakdown": {{ (model_breakdown | tojson) if model_breakdown else '{}' }},
+      "clinical_table": {{ (clinical_table | tojson) if clinical_table else '[]' }},
+      "leipzig_breakdown": {{ (leipzig_breakdown | tojson) if leipzig_breakdown else '{}' }},
+      "safety_assessment": {{ (safety_assessment | tojson) if safety_assessment else '{}' }}
     };
 
     {% if current_user.role != 'lab_staff' %}

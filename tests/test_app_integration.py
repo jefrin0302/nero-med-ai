@@ -260,6 +260,74 @@ class TestAppIntegration(unittest.TestCase):
                 "I do not have access to any medical documents and cannot answer."
             )
 
+    def test_submit_report_and_chatbot_answers_patient_name_and_high_values(self):
+        """Verifies /submit embeds full report context in result.html and /api/chat answers patient-report questions."""
+        import re
+        form_data = get_synthetic_form_data(
+            patient_name="Meera Krishnan",
+            patient_id="NEUROMED099",
+        )
+        form_data.update({
+            "inputCeruloplasmin": "7.5",
+            "inputCopperUrine": "240.0",
+            "inputFreeCopperBlood": "29.0",
+            "inputALT": "185.0",
+            "inputAST": "210.0",
+            "inputTotalBilirubin": "4.2",
+            "inputKFR": "Yes",
+            "inputGeneMutation": "Yes",
+        })
+        submit_res = self.client.post("/submit", data=form_data)
+        self.assertEqual(submit_res.status_code, 200)
+        html = submit_res.get_data(as_text=True)
+
+        m = re.search(r"window\.CURRENT_PATIENT_REPORT\s*=\s*(\{.*?\});", html, re.DOTALL)
+        self.assertIsNotNone(m, "Expected window.CURRENT_PATIENT_REPORT in result.html")
+        patient_ctx = json.loads(m.group(1))
+        self.assertEqual(patient_ctx["patient_name"], "Meera Krishnan")
+        self.assertEqual(patient_ctx["patient_id"], "NEUROMED099")
+        self.assertTrue(len(patient_ctx["clinical_table"]) > 0)
+
+        # 1. Patient Name question
+        r_name = self.client.post("/api/chat", json={
+            "message": "what is the patient name?",
+            "patient_context": patient_ctx,
+        })
+        self.assertEqual(r_name.status_code, 200)
+        name_txt = r_name.get_json()["response"]
+        self.assertIn("Meera Krishnan", name_txt)
+        self.assertIn("NEUROMED099", name_txt)
+
+        # 2. High / Elevated Values question
+        r_high = self.client.post("/api/chat", json={
+            "message": "what are major values are high in the patient?",
+            "patient_context": patient_ctx,
+        })
+        self.assertEqual(r_high.status_code, 200)
+        high_txt = r_high.get_json()["response"]
+        self.assertIn("240.00 µg/24h", high_txt)
+        self.assertIn("185.00 U/L", high_txt)
+        self.assertIn("210.00 U/L", high_txt)
+        self.assertIn("7.50 mg/dL", high_txt)
+
+        # 3. Specific biomarker (Bilirubin) in 3rd person
+        r_bili = self.client.post("/api/chat", json={
+            "message": "what is the patient's bilirubin in this report?",
+            "patient_context": patient_ctx,
+        })
+        self.assertEqual(r_bili.status_code, 200)
+        self.assertIn("4.20 mg/dL", r_bili.get_json()["response"])
+
+        # 4. Full report summary
+        r_sum = self.client.post("/api/chat", json={
+            "message": "summarize the patient report",
+            "patient_context": patient_ctx,
+        })
+        self.assertEqual(r_sum.status_code, 200)
+        sum_txt = r_sum.get_json()["response"]
+        self.assertIn("Meera Krishnan", sum_txt)
+        self.assertIn("Leipzig Score", sum_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

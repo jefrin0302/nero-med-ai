@@ -979,6 +979,234 @@ def generate_patient_risk_explanation(prob, pred_text, p_data: dict, model_break
 
     return sanitize_bot_answer(body + CLINICAL_CDS_NOTE)
 
+
+def _extract_report_table(p_data: dict, clinical_table: Any = None) -> list:
+    """Returns evaluated clinical parameter table rows, computing from p_data if absent."""
+    if isinstance(clinical_table, list) and clinical_table:
+        return clinical_table
+    if not p_data or not isinstance(p_data, dict):
+        return []
+    try:
+        from clinical_evaluation import evaluate_clinical_parameters
+        return evaluate_clinical_parameters(p_data)
+    except Exception:
+        return []
+
+
+def _classify_abnormal_markers(table_rows: list) -> tuple:
+    """
+    Splits evaluated clinical_table rows into (high_or_positive, low_or_depressed, normal_markers).
+    """
+    high_markers = []
+    low_markers = []
+    normal_markers = []
+
+    for row in table_rows:
+        if not isinstance(row, dict):
+            continue
+        cls = (row.get("badge_class") or "").strip()
+        txt = (row.get("badge_text") or "").strip()
+        txt_low = txt.lower()
+        if cls == "eval-normal":
+            normal_markers.append(row)
+        elif cls in ("eval-abnormal-high", "eval-abnormal-low") or any(
+            kw in txt_low for kw in ("elevated", "high", "pathologically", "present", "detected", "obese", "low", "underweight")
+        ):
+            if any(lk in txt_low for lk in ("low", "underweight", "deficient")):
+                low_markers.append(row)
+            else:
+                high_markers.append(row)
+    return high_markers, low_markers, normal_markers
+
+
+def answer_patient_report_query(
+    user_question: str,
+    clean_q: str,
+    words: list,
+    patient_context: Optional[dict],
+) -> Optional[str]:
+    """
+    Deterministically answers questions strictly from the active patient's generated report
+    (`patient_name`, `patient_id`, prediction, clinical_table high/low/normal values, Leipzig
+    score, and Phase 2 safety alerts) without hallucinating missing data.
+    Returns None if the query is not a patient-report query so guideline RAG handles it.
+    """
+    if not patient_context or not isinstance(patient_context, dict):
+        return None
+
+    p_data = patient_context.get("data") or {}
+    if not isinstance(p_data, dict):
+        p_data = {}
+    patient_name = patient_context.get("patient_name")
+    patient_id = patient_context.get("patient_id")
+    assessment_date = patient_context.get("assessment_date")
+    prob = patient_context.get("probability")
+    pred_text = patient_context.get("prediction", "")
+    leipzig_bd = patient_context.get("leipzig_breakdown") or {}
+    safety_bd = patient_context.get("safety_assessment") or {}
+
+    has_any_report = bool(p_data or patient_name or patient_id or prob is not None or patient_context.get("clinical_table"))
+    if not has_any_report:
+        return None
+
+    has_patient_ref = any(
+        w in words for w in ("my", "mine", "patient", "patients", "report", "case", "record", "assessment")
+    )
+    table_rows = _extract_report_table(p_data, patient_context.get("clinical_table"))
+    high_markers, low_markers, normal_markers = _classify_abnormal_markers(table_rows)
+    alerts = safety_bd.get("alerts") if isinstance(safety_bd, dict) else []
+    active_alerts = [
+        a for a in (alerts or [])
+        if isinstance(a, dict) and a.get("severity") in ("CRITICAL", "WARNING")
+    ]
+
+    # 1. Patient Identity & Demographics Queries ("what is the patient name", "patient id", "age", etc.)
+    identity_terms = {"name", "who", "id", "mrn", "age", "sex", "gender", "bmi", "region", "alcohol", "socioeconomic", "date"}
+    clinical_override_terms = {"leipzig", "ceruloplasmin", "copper", "alt", "ast", "bilirubin", "albumin", "alp", "inr", "ggt", "kf", "atp7b", "high", "low", "abnormal", "elevated"}
+    asks_identity = (
+        any(phrase in clean_q for phrase in (
+            "patient name", "patients name", "name of the patient", "name of patient",
+            "who is this patient", "who is the patient", "patient id", "patients id",
+            "patient age", "patients age", "patient sex", "patients sex", "patient bmi",
+        ))
+        or (has_patient_ref and any(w in words for w in identity_terms) and not any(w in words for w in clinical_override_terms))
+    )
+    if asks_identity:
+        lines = ["Active Patient Report Details:\n"]
+        lines.append(f"• Patient Name: {patient_name if patient_name else 'Not recorded in report'}")
+        lines.append(f"• Patient ID: {patient_id if patient_id else 'Not recorded in report'}")
+        if assessment_date:
+            lines.append(f"• Assessment Date: {assessment_date}")
+        if p_data:
+            if p_data.get("Age") is not None:
+                lines.append(f"• Age: {int(float(p_data['Age']))} years")
+            if p_data.get("Sex"):
+                lines.append(f"• Sex: {p_data['Sex']}")
+            if p_data.get("BMI") is not None:
+                lines.append(f"• BMI: {p_data['BMI']} kg/m²")
+            if p_data.get("Region"):
+                lines.append(f"• Geographic Region: {p_data['Region']}")
+            if p_data.get("Alcohol Use") is not None:
+                lines.append(f"• Alcohol Use: {p_data['Alcohol Use']}")
+        if prob is not None:
+            lines.append(f"• Model Risk Assessment: {pred_text} ({prob}% probability)")
+        return sanitize_bot_answer("\n".join(lines))
+
+    # 2. High / Elevated / Low / Abnormal Values & Safety Alerts Queries
+    asks_high_or_abnormal = (
+        any(phrase in clean_q for phrase in (
+            "values are high", "value is high", "values high", "high values", "major values",
+            "major findings", "abnormal values", "abnormal findings", "values are low",
+            "elevated values", "out of range", "safety alert", "safety alerts", "critical alert",
+        ))
+        or (has_patient_ref and any(w in words for w in (
+            "high", "elevated", "abnormal", "major", "low", "depressed", "raised",
+            "out", "alert", "alerts", "warning", "warnings", "flag", "flags", "exceed", "exceeding"
+        )))
+    )
+    if asks_high_or_abnormal:
+        header_id = f"{patient_name or 'Current Patient'}" + (f" (ID: {patient_id})" if patient_id else "")
+        lines = [f"Abnormal & Flagged Values in Report — {header_id}:\n"]
+
+        if high_markers:
+            lines.append("• High / Elevated / Positive Findings:")
+            for r in high_markers:
+                lines.append(
+                    f"  - {r.get('label')}: {r.get('formatted_value')} "
+                    f"[{r.get('badge_text')}; Ref: {r.get('reference_boundary')}]"
+                )
+        else:
+            lines.append("• High / Elevated / Positive Findings: None (no elevated biochemical or positive clinical markers flagged).")
+
+        if low_markers:
+            lines.append("\n• Low / Depressed Findings:")
+            for r in low_markers:
+                lines.append(
+                    f"  - {r.get('label')}: {r.get('formatted_value')} "
+                    f"[{r.get('badge_text')}; Ref: {r.get('reference_boundary')}]"
+                )
+
+        if active_alerts:
+            lines.append("\n• Active Clinical Safety Alerts (Phase 2):")
+            for a in active_alerts:
+                lines.append(f"  - [{a.get('severity')}] {a.get('title')}: {a.get('message')}")
+
+        if isinstance(leipzig_bd, dict) and leipzig_bd.get("total_score") is not None:
+            lines.append(
+                f"\n• Leipzig Score: {leipzig_bd.get('total_score')} points "
+                f"({leipzig_bd.get('diagnostic_label') or leipzig_bd.get('classification', '')})"
+            )
+        if prob is not None:
+            lines.append(f"• Ensemble Risk Score: {prob}% ({pred_text})")
+        return sanitize_bot_answer("\n".join(lines))
+
+    # 3. Full Report Summary / All Lab Values Queries (1st or 3rd person)
+    asks_summary = (
+        any(phrase in clean_q for phrase in (
+            "my labs", "my values", "my parameters", "my lab values", "my test results", "my numbers",
+            "patient labs", "patient values", "patients values", "patient data", "patients data",
+            "patient datas", "patient report", "patients report", "report summary", "patient summary",
+            "summarize report", "summarize the report", "summarize this report", "summarize patient",
+            "summary of the report", "summary of report", "all values", "all labs", "from the report",
+            "values in the report", "data in the report", "datas in the report", "what is in this report",
+        ))
+        or (has_patient_ref and any(w in words for w in ("summary", "summarize", "overview", "details", "everything", "datas")))
+    )
+    if asks_summary:
+        header_id = f"{patient_name or 'Anonymous Patient'}" + (f" (ID: {patient_id})" if patient_id else "")
+        lines = [f"Clinical Assessment Report Summary — {header_id}:"]
+        if assessment_date:
+            lines.append(f"Assessment Date: {assessment_date}")
+        if prob is not None:
+            lines.append(f"Model Assessment: {pred_text} ({prob}% probability)")
+        if isinstance(leipzig_bd, dict) and leipzig_bd.get("total_score") is not None:
+            lines.append(
+                f"Leipzig Score: {leipzig_bd.get('total_score')} points "
+                f"({leipzig_bd.get('diagnostic_label') or leipzig_bd.get('classification', '')})"
+            )
+        if high_markers or low_markers:
+            flagged_names = [f"{r.get('label')} ({r.get('formatted_value')} — {r.get('badge_text')})" for r in (high_markers + low_markers)]
+            lines.append("\n• Major Flagged / Abnormal Findings:\n  - " + "\n  - ".join(flagged_names))
+        if table_rows:
+            lines.append("\n• Recorded Clinical & Laboratory Parameters:")
+            for r in table_rows:
+                lines.append(f"  - {r.get('label')}: {r.get('formatted_value')} ({r.get('badge_text')})")
+        if active_alerts:
+            lines.append("\n• Clinical Safety Alerts:")
+            for a in active_alerts:
+                lines.append(f"  - [{a.get('severity')}] {a.get('title')}: {a.get('message')}")
+        return sanitize_bot_answer("\n".join(lines))
+
+    # 4. Individual Biomarker Lookup for 3rd-Person Report Questions ("what is the patient's bilirubin / serum copper / INR...")
+    if has_patient_ref and table_rows:
+        marker_aliases = [
+            (["bilirubin", "total bilirubin"], "Total Bilirubin"),
+            (["albumin"], "Albumin"),
+            (["alp", "alkaline phosphatase"], "Alkaline Phosphatase (ALP)"),
+            (["inr", "prothrombin"], "Prothrombin Time / INR"),
+            (["ggt", "gamma glutamyl"], "Gamma-Glutamyl Transferase (GGT)"),
+            (["serum copper", "blood copper", "total copper", "copper in blood"], "Copper in Blood Serum"),
+            (["neurological"], "Neurological Symptoms Score"),
+            (["psychiatric"], "Psychiatric Symptoms"),
+            (["cognitive"], "Cognitive Function Score"),
+            (["family history"], "Family History"),
+        ]
+        for aliases, raw_key in marker_aliases:
+            if any(al in clean_q for al in aliases):
+                matched = [r for r in table_rows if r.get("raw_key") == raw_key]
+                if matched:
+                    r = matched[0]
+                    return sanitize_bot_answer(
+                        f"{r.get('label')} ({patient_name or 'Active Patient'}):\n\n"
+                        f"• Patient Value: {r.get('formatted_value')}\n"
+                        f"• Reference Range: {r.get('reference_boundary')}\n"
+                        f"• Clinical Status: {r.get('badge_text')}"
+                    )
+                return sanitize_bot_answer(f"{raw_key} is not recorded in the current patient assessment.")
+
+    return None
+
+
 def handle_medication_safety(clean_q: str) -> str:
     """
     Provides safe, clinical guidance when a user asks about stopping, pausing,
@@ -5166,8 +5394,11 @@ CRITICAL GROUNDING RULES:
         # Extract recent subject from conversational turns for pronoun resolution
         recent_topic = self._extract_recent_topic(chat_history)
 
-        # Detect referential expressions / pronouns for patient-specific values
+        # Detect referential expressions / patient-report references
         has_possessive = any(w in words for w in ["my", "mine"]) or "my value" in clean_q or "my level" in clean_q
+        has_patient_ref = has_possessive or any(
+            w in words for w in ["patient", "patients", "report", "case", "record", "assessment"]
+        )
         is_referential_followup = any(phrase in clean_q for phrase in [
             "why is it low", "why is it high", "why is it elevated", "is it normal",
             "is it low", "is it high", "is it abnormal", "what is it", "why low", "why high",
@@ -5235,10 +5466,19 @@ CRITICAL GROUNDING RULES:
         # 2. LEIPZIG CONSENSUS SCORING (Patient-Specific vs Educational)
         # =============================================================
         is_leipzig_query = any(term in clean_q for term in ["leipzig", "leipzig score", "leipzig criteria", "leipzig points"]) or (recent_topic == "leipzig score" and (has_possessive or is_referential_followup or "score" in words or "criteria" in words))
-        is_patient_leipzig = is_leipzig_query and (has_possessive or any(phrase in clean_q for phrase in ["my score", "my leipzig", "calculate my", "calculate score", "my points", "what is mine", "calculate mine"]))
+        is_patient_leipzig = is_leipzig_query and (has_patient_ref or any(phrase in clean_q for phrase in ["my score", "my leipzig", "calculate my", "calculate score", "my points", "what is mine", "calculate mine"]))
 
-        if is_patient_leipzig:
+        if is_patient_leipzig and p_data:
             return _finish(calculate_patient_leipzig_score(p_data), "patient_analytics")
+        if is_leipzig_query and has_possessive:
+            return _finish(calculate_patient_leipzig_score(p_data), "patient_analytics")
+
+        # =============================================================
+        # 2.5 ACTIVE PATIENT REPORT Q&A (Identity, High/Abnormal Values, Summary)
+        # =============================================================
+        report_reply = answer_patient_report_query(user_question, clean_q, words, patient_context)
+        if report_reply is not None:
+            return _finish(report_reply, "patient_analytics")
 
         # =============================================================
         # 3. PATIENT RISK & PREDICTION EXPLANATION (Actual Values & CDS Note)
@@ -5247,7 +5487,7 @@ CRITICAL GROUNDING RULES:
         query_asks_score = any(k in words for k in ["why", "what", "explain", "interpret", "meaning", "mean", "how", "breakdown"]) and any(k in words for k in score_keywords)
         is_risk_explanation = (query_asks_score or any(phrase in clean_q for phrase in [
             "my risk", "my score", "my prediction", "my probability", "explain my result", "explain my score",
-            "why is my risk", "why is risk", "why positive", "why negative", "why 33", "what does 33", "diagnose me"
+            "patient risk", "patients risk", "why is my risk", "why is risk", "why positive", "why negative", "why 33", "what does 33", "diagnose me"
         ])) and not is_leipzig_query
         if is_risk_explanation:
             if prob is not None:
@@ -5264,32 +5504,40 @@ CRITICAL GROUNDING RULES:
         # =============================================================
         # 4. PATIENT-SPECIFIC BIOMARKER EVALUATION & PRONOUN RESOLUTION
         # =============================================================
-        if "ceruloplasmin" in clean_q and (has_possessive or any(w in words for w in ["mine", "level", "value"])):
+        if "ceruloplasmin" in clean_q and (has_patient_ref or any(w in words for w in ["mine", "level", "value"])):
             return _finish(evaluate_patient_specific_biomarker("ceruloplasmin", p_data), "patient_analytics")
         if (has_possessive or is_referential_followup) and recent_topic == "ceruloplasmin" and p_data:
             return _finish(evaluate_patient_specific_biomarker("ceruloplasmin", p_data), "patient_analytics")
 
-        if any(phrase in clean_q for phrase in ["my urine copper", "my urinary copper", "my 24h copper", "my 24 hour copper", "my copper in urine"]):
+        if any(phrase in clean_q for phrase in ["my urine copper", "my urinary copper", "my 24h copper", "my 24 hour copper", "my copper in urine"]) or (
+            has_patient_ref and any(phrase in clean_q for phrase in ["urine copper", "urinary copper", "24h copper", "24 hour copper", "copper in urine"])
+        ):
             return _finish(evaluate_patient_specific_biomarker("urine copper", p_data), "patient_analytics")
         if (has_possessive or is_referential_followup) and recent_topic == "urinary copper" and p_data:
             return _finish(evaluate_patient_specific_biomarker("urine copper", p_data), "patient_analytics")
 
-        if "free copper" in clean_q and has_possessive:
+        if "free copper" in clean_q and has_patient_ref:
             return _finish(evaluate_patient_specific_biomarker("free copper", p_data), "patient_analytics")
         if (has_possessive or is_referential_followup) and recent_topic == "free copper" and p_data:
             return _finish(evaluate_patient_specific_biomarker("free copper", p_data), "patient_analytics")
 
-        if any(term in clean_q for term in ["my alt", "my ast", "my liver enzyme", "my liver enzymes", "my transaminases"]):
+        if any(term in clean_q for term in ["my alt", "my ast", "my liver enzyme", "my liver enzymes", "my transaminases"]) or (
+            has_patient_ref and any(term in words for term in ["alt", "ast", "transaminases", "enzymes"])
+        ):
             return _finish(evaluate_patient_specific_biomarker("alt", p_data), "patient_analytics")
         if (has_possessive or is_referential_followup) and recent_topic == "liver enzymes" and p_data:
             return _finish(evaluate_patient_specific_biomarker("alt", p_data), "patient_analytics")
 
-        if any(term in clean_q for term in ["my kf", "my kayser", "do i have kf", "do i have rings", "my rings"]):
+        if any(term in clean_q for term in ["my kf", "my kayser", "do i have kf", "do i have rings", "my rings"]) or (
+            has_patient_ref and any(term in clean_q for term in ["kf ring", "kf rings", "kayser fleischer"])
+        ):
             return _finish(evaluate_patient_specific_biomarker("kf rings", p_data), "patient_analytics")
         if (has_possessive or is_referential_followup) and recent_topic == "kayser-fleischer rings" and p_data:
             return _finish(evaluate_patient_specific_biomarker("kf rings", p_data), "patient_analytics")
 
-        if any(term in clean_q for term in ["my atp7b", "my mutation", "my gene", "do i have atp7b", "do i have mutation"]):
+        if any(term in clean_q for term in ["my atp7b", "my mutation", "my gene", "do i have atp7b", "do i have mutation"]) or (
+            has_patient_ref and any(term in words for term in ["atp7b", "mutation", "genetic", "gene"])
+        ):
             return _finish(evaluate_patient_specific_biomarker("atp7b", p_data), "patient_analytics")
         if (has_possessive or is_referential_followup) and recent_topic == "atp7b gene" and p_data:
             return _finish(evaluate_patient_specific_biomarker("atp7b", p_data), "patient_analytics")

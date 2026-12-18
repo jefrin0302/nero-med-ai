@@ -103,6 +103,11 @@ ALIAS_MAP = {
     "urine_copper": "Copper in Urine",
     "urinary_copper": "Copper in Urine",
     "24h_urinary_copper": "Copper in Urine",
+    "24h_urine_copper": "Copper in Urine",
+    "24_hour_urine_copper": "Copper in Urine",
+    "24_hour_urinary_copper": "Copper in Urine",
+    "24_hr_urine_copper": "Copper in Urine",
+    "24_hr_urinary_copper": "Copper in Urine",
     # LFTs & Enzymes
     "alt": "ALT",
     "alanine_aminotransferase": "ALT",
@@ -144,8 +149,11 @@ ALIAS_MAP = {
     "atp7b": "ATB7B Gene Mutation",
     # Metadata Aliases
     "patient_name": "_patient_name",
+    "full_name": "_patient_name",
     "name": "_patient_name",
     "patient_id": "_patient_id",
+    "mrn": "_patient_id",
+    "record_id": "_patient_id",
     "id": "_patient_id"
 }
 
@@ -186,7 +194,7 @@ FEATURE_PATTERNS = {
         r'(?:Free\s+(?:\(Non-[\s\n]*Ceruloplasmin\)\s+)?Copper(?:\s+in\s+Blood(?:\s+Serum)?)?|Non-Ceruloplasmin\s+Copper)\s*[:=\t\s\n-]*\s*([0-9]+(?:\.[0-9]+)?)'
     ],
     "Copper in Urine": [
-        r'(?:24h?\s*(?:Urinary|Urine)?\s*Copper(?:\s*Excretion)?|Copper\s+in\s+Urine|Urine\s+Copper)\s*[:=\t\s\n-]*\s*([0-9]+(?:\.[0-9]+)?)'
+        r'(?:24[-\s]*(?:hours?|hrs?|h)?\s*(?:Urinary|Urine)?\s*Copper(?:\s*Excretion)?|Copper\s+in\s+Urine|Urine\s+Copper)\s*[:=\t\s\n-]*\s*([0-9]+(?:\.[0-9]+)?)'
     ],
     "ALT": [
         r'(?:Alanine\s+Aminotransferase(?:\s*\(ALT\))?|ALT)\s*[:=\t\s\n-]*\s*([0-9]+(?:\.[0-9]+)?)'
@@ -244,7 +252,16 @@ def normalize_column_name(raw_name: str) -> Optional[str]:
 
     # Normalize punctuation & underscores
     slug = re.sub(r'[^a-z0-9]', '_', cleaned.lower()).strip('_')
-    return ALIAS_MAP.get(slug) or ALIAS_MAP.get(cleaned.lower())
+    match = ALIAS_MAP.get(slug) or ALIAS_MAP.get(cleaned.lower())
+    if match:
+        return match
+
+    # Strip trailing parenthetical units like "Ceruloplasmin (mg/dL)" or "BMI (kg/m2)"
+    no_unit = re.sub(r'\s*\([^()]*\)\s*$', '', cleaned).strip()
+    if no_unit and no_unit != cleaned:
+        no_unit_slug = re.sub(r'[^a-z0-9]', '_', no_unit.lower()).strip('_')
+        return ALIAS_MAP.get(no_unit_slug) or ALIAS_MAP.get(no_unit.lower())
+    return None
 
 
 def validate_and_coerce_field(canonical_name: str, raw_value: Any) -> Tuple[Optional[Any], Optional[str]]:
@@ -356,21 +373,105 @@ def validate_and_coerce_field(canonical_name: str, raw_value: Any) -> Tuple[Opti
 
 def extract_text_from_pdf(file_bytes: bytes) -> str:
     """Extracts raw text from PDF document using pypdf."""
+    full_text, _ = extract_content_from_pdf(file_bytes)
+    return full_text
+
+
+def extract_content_from_pdf(file_bytes: bytes) -> Tuple[str, List[List[str]]]:
+    """
+    Extracts raw text and reconstructed table rows from a PDF document using pypdf.
+    Combines standard extraction with layout-mode column splitting so tabular PDFs
+    (such as No. | Field | Value | Unit) parse identically to Word tables.
+    """
     if not pypdf:
         raise RuntimeError("pypdf library is not installed on the system.")
     try:
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
         if reader.is_encrypted:
             try:
-                reader.decrypt("")
+                decrypt_res = reader.decrypt("")
+                if not decrypt_res:
+                    raise ValueError("PDF is encrypted / password-protected and cannot be read.")
+            except ValueError:
+                raise
             except Exception:
                 raise ValueError("PDF is encrypted / password-protected and cannot be read.")
-        pages_text = []
+        pages_text: List[str] = []
+        table_rows: List[List[str]] = []
+
         for page in reader.pages:
-            txt = page.extract_text()
-            if txt:
-                pages_text.append(txt)
-        return "\n".join(pages_text).strip()
+            plain_txt = ""
+            try:
+                plain_txt = page.extract_text() or ""
+            except Exception:
+                plain_txt = ""
+
+            layout_txt = ""
+            try:
+                layout_txt = page.extract_text(extraction_mode="layout") or ""
+            except TypeError:
+                layout_txt = ""
+            except Exception:
+                layout_txt = ""
+
+            chosen_txt = plain_txt.strip() or layout_txt.strip()
+            if chosen_txt:
+                pages_text.append(chosen_txt)
+
+            # Reconstruct table rows from layout-mode multi-space columns or pipe/tab lines
+            row_source = layout_txt or plain_txt
+            for line in row_source.splitlines():
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                if "|" in stripped:
+                    cells = [c.strip() for c in stripped.split("|") if c.strip()]
+                elif "\t" in stripped:
+                    cells = [c.strip() for c in stripped.split("\t") if c.strip()]
+                else:
+                    cells = [c.strip() for c in re.split(r"\s{2,}", stripped) if c.strip()]
+                if len(cells) >= 2:
+                    table_rows.append(cells)
+
+            # Also handle single-space numbered table rows: "1 Name Saranya Kumar", "11 24-hour Urine Copper 37.2 µg/24h"
+            for line in plain_txt.splitlines():
+                s_line = line.strip()
+                m_num = re.match(r"^(\d{1,2})\s+(.+)$", s_line)
+                if not m_num:
+                    continue
+                row_no, rest = m_num.group(1), m_num.group(2).strip()
+                rest_tokens = rest.split()
+                # Match longest alias prefix inside the line
+                for split_idx in range(min(4, len(rest_tokens) - 1), 0, -1):
+                    cand_key = " ".join(rest_tokens[:split_idx])
+                    if normalize_column_name(cand_key):
+                        cand_val = " ".join(rest_tokens[split_idx:])
+                        # Strip trailing unit token if numeric/boolean value precedes a known unit
+                        val_parts = cand_val.split()
+                        if len(val_parts) >= 2 and re.match(r"^[-+]?\d+(?:\.\d+)?$", val_parts[0]):
+                            cand_val = val_parts[0]
+                        table_rows.append([row_no, cand_key, cand_val])
+                        break
+
+            # Also handle vertical/cell-per-line PDF table extractions (e.g., "11\n24-hour Urine\nCopper\n37.2")
+            non_empty_lines = [ln.strip() for ln in plain_txt.splitlines() if ln.strip()]
+            idx = 0
+            while idx < len(non_empty_lines) - 2:
+                if re.match(r"^\d{1,2}$", non_empty_lines[idx]):
+                    k1 = non_empty_lines[idx + 1]
+                    if normalize_column_name(k1):
+                        table_rows.append([non_empty_lines[idx], k1, non_empty_lines[idx + 2]])
+                        idx += 3
+                        continue
+                    if idx + 3 < len(non_empty_lines):
+                        k2 = f"{k1} {non_empty_lines[idx + 2]}"
+                        if normalize_column_name(k2):
+                            table_rows.append([non_empty_lines[idx], k2, non_empty_lines[idx + 3]])
+                            idx += 4
+                            continue
+                idx += 1
+
+        return "\n".join(pages_text).strip(), table_rows
     except Exception as e:
         if isinstance(e, ValueError):
             raise
@@ -446,10 +547,14 @@ def parse_unstructured_document(
     unrecognized_cols: List[str] = []
 
     # 1. Extract patient metadata from text
-    m_name = re.search(r'(?:Patient(?:\s+Full)?\s+Name|Full\s+Name|^Name)\s*[:=\t-]\s*([^\n\r,;|]+)', full_text, re.IGNORECASE | re.MULTILINE)
+    m_name = re.search(
+        r'(?:Patient(?:\s+Full)?\s+Name|Full\s+Name|(?:^\s*(?:\d{1,2}\s+)?Name))\s*(?:[:=\t-]+|\s{2,}|\s+(?=[A-Z]))([^\n\r,;|]+)',
+        full_text,
+        re.IGNORECASE | re.MULTILINE,
+    )
     if m_name:
         cand_name = m_name.group(1).strip()
-        invalid_name_terms = ("measured value", "reference range", "clinical indicator", "parameter status", "specimen type", "sample type", "reference boundary")
+        invalid_name_terms = ("measured value", "reference range", "clinical indicator", "parameter status", "specimen type", "sample type", "reference boundary", "value unit", "field value")
         if len(cand_name) > 1 and not any(term in cand_name.lower() for term in invalid_name_terms):
             patient_name = cand_name
 
@@ -457,16 +562,19 @@ def parse_unstructured_document(
     if m_id:
         patient_id = m_id.group(1).strip()
 
-    # 2. Extract from structured table rows if available (e.g. Word docx tables)
+    # 2. Extract from structured table rows if available (e.g. Word docx or PDF tables)
     for cells in (table_rows or []):
         if len(cells) < 2:
             continue
         raw_key = cells[0].strip()
+        # Skip table header rows (e.g., No. | Field | Value | Unit)
+        if raw_key.lower() in ("no", "no.", "#", "field", "parameter") and cells[1].strip().lower() in ("field", "value", "parameter", "measured value"):
+            continue
         canon = normalize_column_name(raw_key) if raw_key else None
         raw_val = cells[1].strip() if len(cells) > 1 else ""
 
         # If column 0 is a row number (e.g. '1', '20') or empty, check column 1 for feature name
-        if (not canon or canon not in CANONICAL_FEATURES) and len(cells) >= 3 and (raw_key.isdigit() or not raw_key):
+        if (not canon or (canon not in CANONICAL_FEATURES and canon not in ("_patient_name", "_patient_id"))) and len(cells) >= 3 and (raw_key.isdigit() or not raw_key):
             cand_key = cells[1].strip()
             cand_canon = normalize_column_name(cand_key)
             if cand_canon:
@@ -511,6 +619,121 @@ def parse_unstructured_document(
     return patient_name, patient_id, imported_fields, form_field_map, missing_fields, rejected_fields, unrecognized_cols
 
 
+_LONG_CSV_FIELD_COLS = {
+    "field", "field_name", "parameter", "parameter_name", "biomarker", "analyte",
+    "test", "test_name", "test_item", "lab_test", "feature", "key", "metric",
+    "clinical_parameter", "clinical_field", "attribute", "item",
+}
+_LONG_CSV_VALUE_COLS = {
+    "value", "val", "result", "measured_value", "measurement", "measured",
+    "finding", "score", "reading",
+}
+
+
+def _decode_text_bytes(file_bytes: bytes) -> str:
+    """Decodes UTF-8 (with/without BOM), UTF-16 (LE/BE), or Latin-1 text safely."""
+    if file_bytes.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return file_bytes.decode("utf-16", errors="replace")
+    if b"\x00" in file_bytes[:200]:
+        try:
+            return file_bytes.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+        except Exception:
+            pass
+    try:
+        return file_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return file_bytes.decode("latin-1", errors="replace")
+
+
+def _detect_csv_delimiter(sample_lines: List[str]) -> str:
+    """Detects delimiter (comma, semicolon, tab, or pipe) from non-empty header/data lines."""
+    if not sample_lines:
+        return ","
+    header = sample_lines[0]
+    counts = {d: header.count(d) for d in (",", "\t", ";", "|")}
+    best_delim = max(counts, key=lambda d: counts[d])
+    return best_delim if counts[best_delim] > 0 else ","
+
+
+def _collect_kv_pairs_from_json(obj: Any, kv_pairs: List[Tuple[Any, Any]]) -> None:
+    """
+    Collects (key, value) pairs from either flat JSON records or nested sectioned
+    diagnostic JSON records (e.g., {"sections": {"Demographics": {"Age": {"value": 23}}}}).
+    Preserves duplicate/conflicting keys for downstream validation.
+    """
+    if isinstance(obj, dict):
+        for raw_k, raw_v in obj.items():
+            if raw_k is None:
+                continue
+            k_str = str(raw_k).strip()
+            if k_str.startswith(("_comment", "_notice", "#")):
+                continue
+            if isinstance(raw_v, dict):
+                if "value" in raw_v:
+                    kv_pairs.append((k_str, raw_v.get("value")))
+                elif any(vk in raw_v for vk in ("val", "result", "measured_value")):
+                    for vk in ("val", "result", "measured_value"):
+                        if vk in raw_v:
+                            kv_pairs.append((k_str, raw_v.get(vk)))
+                            break
+                else:
+                    _collect_kv_pairs_from_json(raw_v, kv_pairs)
+            elif isinstance(raw_v, list) and all(isinstance(el, dict) for el in raw_v):
+                _collect_kv_pairs_from_json(raw_v, kv_pairs)
+            else:
+                kv_pairs.append((k_str, raw_v))
+    elif isinstance(obj, list):
+        for item in obj:
+            if not isinstance(item, dict):
+                continue
+            norm_map = {re.sub(r"[^a-z0-9]", "_", str(k).strip().lower()).strip("_"): k for k in item.keys()}
+            f_col = next((norm_map[c] for c in _LONG_CSV_FIELD_COLS if c in norm_map), None)
+            if not f_col and "name" in norm_map:
+                cand_name_val = str(item.get(norm_map["name"]) or "").strip()
+                if normalize_column_name(cand_name_val):
+                    f_col = norm_map["name"]
+            v_col = next((norm_map[c] for c in _LONG_CSV_VALUE_COLS if c in norm_map), None)
+            if f_col and v_col:
+                for meta_k in ("patient_id", "patient_name", "id", "name"):
+                    if meta_k in norm_map and norm_map[meta_k] != f_col:
+                        kv_pairs.append((norm_map[meta_k], item.get(norm_map[meta_k])))
+                kv_pairs.append((item.get(f_col), item.get(v_col)))
+            else:
+                _collect_kv_pairs_from_json(item, kv_pairs)
+
+
+def _extract_kv_pairs_from_csv(rows: List[Dict[str, Any]], headers: List[str]) -> List[Tuple[Any, Any]]:
+    """
+    Extracts (key, value) pairs from either wide-format CSV (feature columns in row 0)
+    or long/tidy EAV CSV (e.g., patient_id,data_type,no,section,field,value,unit across all rows).
+    """
+    has_wide_feature = any(normalize_column_name(h) in CANONICAL_FEATURES for h in headers if h)
+    norm_headers = {re.sub(r"[^a-z0-9]", "_", h.strip().lower()).strip("_"): h for h in headers if h}
+    field_col = next((norm_headers[c] for c in _LONG_CSV_FIELD_COLS if c in norm_headers), None)
+    value_col = next((norm_headers[c] for c in _LONG_CSV_VALUE_COLS if c in norm_headers), None)
+
+    if not has_wide_feature and field_col and value_col:
+        kv_pairs: List[Tuple[Any, Any]] = []
+        meta_cols = [
+            h for h in headers
+            if h and normalize_column_name(h) in ("_patient_id", "_patient_name") and h != field_col
+        ]
+        seen_meta = set()
+        for row in rows:
+            for mc in meta_cols:
+                mv = row.get(mc)
+                if mv is not None and str(mv).strip() and (mc, str(mv).strip()) not in seen_meta:
+                    seen_meta.add((mc, str(mv).strip()))
+                    kv_pairs.append((mc, mv))
+            raw_field = row.get(field_col)
+            raw_val = row.get(value_col)
+            if raw_field is not None and str(raw_field).strip():
+                kv_pairs.append((str(raw_field).strip(), raw_val))
+        return kv_pairs
+
+    return list(rows[0].items())
+
+
 def parse_lab_file_content(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     """
     Parses and validates CSV, JSON, PDF, or Word (.docx / .doc) laboratory file content.
@@ -551,13 +774,13 @@ def parse_lab_file_content(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     # Handle PDF
     if is_pdf:
         try:
-            pdf_text = extract_text_from_pdf(file_bytes)
-            if not pdf_text:
+            pdf_text, table_rows = extract_content_from_pdf(file_bytes)
+            if not pdf_text and not table_rows:
                 return {
                     "success": False,
                     "error": "PDF file contains no extractable text or is empty. Please upload a digital PDF report."
                 }
-            p_name, p_id, imp_f, form_m, miss_f, rej_f, unrec_c = parse_unstructured_document(pdf_text)
+            p_name, p_id, imp_f, form_m, miss_f, rej_f, unrec_c = parse_unstructured_document(pdf_text, table_rows)
             return {
                 "success": True,
                 "filename": filename,
@@ -630,18 +853,29 @@ def parse_lab_file_content(file_bytes: bytes, filename: str) -> Dict[str, Any]:
             return {"success": False, "error": f"Failed to parse Word (.doc) document: {str(e)}"}
 
     # Handle JSON and CSV
-    raw_dict: Dict[str, Any] = {}
+    kv_pairs: List[Tuple[Any, Any]] = []
 
     if is_json:
         try:
-            text = file_bytes.decode("utf-8-sig", errors="replace")
+            text = _decode_text_bytes(file_bytes)
             parsed = json.loads(text)
             if isinstance(parsed, list):
                 if len(parsed) == 0 or not isinstance(parsed[0], dict):
                     return {"success": False, "error": "JSON list is empty or does not contain patient record objects."}
-                raw_dict = parsed[0]
+                first_keys = {re.sub(r"[^a-z0-9]", "_", str(k).strip().lower()).strip("_") for k in parsed[0].keys()}
+                has_key_col = any(k in _LONG_CSV_FIELD_COLS for k in first_keys) or (
+                    "name" in first_keys and any(
+                        normalize_column_name(str(v or "")) is not None
+                        for k, v in parsed[0].items()
+                        if str(k).strip().lower() == "name"
+                    )
+                )
+                if has_key_col and any(k in _LONG_CSV_VALUE_COLS for k in first_keys):
+                    _collect_kv_pairs_from_json(parsed, kv_pairs)
+                else:
+                    _collect_kv_pairs_from_json(parsed[0], kv_pairs)
             elif isinstance(parsed, dict):
-                raw_dict = parsed
+                _collect_kv_pairs_from_json(parsed, kv_pairs)
             else:
                 return {"success": False, "error": "JSON root must be an object or a list of record objects."}
         except Exception as e:
@@ -649,16 +883,19 @@ def parse_lab_file_content(file_bytes: bytes, filename: str) -> Dict[str, Any]:
 
     if is_csv:
         try:
-            text = file_bytes.decode("utf-8-sig", errors="replace")
-            sample_line = text.splitlines()[0] if text.splitlines() else ""
-            delimiter = "\t" if "\t" in sample_line and "," not in sample_line else ","
-            raw_reader = list(csv.reader(io.StringIO(text), delimiter=delimiter))
+            text = _decode_text_bytes(file_bytes)
+            non_blank_lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+            if not non_blank_lines:
+                return {"success": False, "error": "CSV file is completely empty."}
+            cleaned_csv_text = "\n".join(non_blank_lines)
+            delimiter = _detect_csv_delimiter(non_blank_lines)
+            raw_reader = list(csv.reader(io.StringIO(cleaned_csv_text), delimiter=delimiter))
             if not raw_reader:
                 return {"success": False, "error": "CSV file is completely empty."}
             headers = [h.strip() for h in raw_reader[0] if h is not None]
             if len(raw_reader) < 2:
                 return {"success": False, "error": "CSV file contains headers but no patient data rows."}
-            
+
             seen_headers = {}
             for h in headers:
                 if not h:
@@ -672,11 +909,11 @@ def parse_lab_file_content(file_bytes: bytes, filename: str) -> Dict[str, Any]:
                     "error": f"CSV contains duplicate column headers: {', '.join(duplicate_headers)}. Please remove redundant columns."
                 }
 
-            reader = csv.DictReader(io.StringIO(text), delimiter=delimiter)
+            reader = csv.DictReader(io.StringIO(cleaned_csv_text), delimiter=delimiter)
             rows = list(reader)
             if not rows:
                 return {"success": False, "error": "CSV file contains no data rows."}
-            raw_dict = rows[0]
+            kv_pairs = _extract_kv_pairs_from_csv(rows, headers)
         except Exception as e:
             return {"success": False, "error": f"Malformed CSV file: {str(e)}"}
 
@@ -685,18 +922,18 @@ def parse_lab_file_content(file_bytes: bytes, filename: str) -> Dict[str, Any]:
     canonical_candidates: Dict[str, List[Tuple[str, Any]]] = {}
     unrecognized_cols: List[str] = []
 
-    for raw_k, raw_v in raw_dict.items():
+    for raw_k, raw_v in kv_pairs:
         if raw_k is None:
             continue
         k_str = str(raw_k).strip()
-        if k_str.startswith(("_comment", "_notice", "#")):
+        if not k_str or k_str.startswith(("_comment", "_notice", "#")):
             continue
         canon = normalize_column_name(k_str)
         if canon == "_patient_name":
-            if raw_v is not None and str(raw_v).strip():
+            if raw_v is not None and str(raw_v).strip() and not patient_name:
                 patient_name = str(raw_v).strip()
         elif canon == "_patient_id":
-            if raw_v is not None and str(raw_v).strip():
+            if raw_v is not None and str(raw_v).strip() and not patient_id:
                 patient_id = str(raw_v).strip()
         elif canon in CANONICAL_FEATURES:
             canonical_candidates.setdefault(canon, []).append((k_str, raw_v))

@@ -1,0 +1,55 @@
+# Python virtual environments
+venv/
+.venv/
+env/
+ENV/
+
+# Python cache & compiled files
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+
+# Environment variables & secrets
+.env
+*.env
+.env.*
+
+# IDEs & Editor configurations
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# Vector database local cache
+chroma_db/
+document_analyzer_store/
+backups/
+
+# Logs & temp files
+*.log
+scratch/
+*.tmp
+*.swp
+.DS_Store
+
+# Generated runtime user diagnostic plots
+static/uploads/*
+!static/uploads/.gitkeep
+
+# SQLite databases & backups (contains clinical / patient health data)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Quarantined guideline uploads
+medical_docs/pending/*
+!medical_docs/pending/.gitkeep
+
+# IDE workspace files
+*.code-workspace
+
+

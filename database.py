@@ -15,6 +15,8 @@ import os
 import sqlite3
 import json
 import re
+import csv
+import io
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 from datetime import datetime
@@ -157,11 +159,13 @@ def init_db(db_path: Optional[str] = None) -> None:
             );
         """)
 
-        # Schema migration check: ensure model_version column exists on existing assessments tables
+        # Schema migration check: ensure model_version and rf_prob columns exist on existing assessments tables
         cursor.execute("PRAGMA table_info(assessments);")
         existing_cols = [row[1] for row in cursor.fetchall()]
         if existing_cols and "model_version" not in existing_cols:
             cursor.execute("ALTER TABLE assessments ADD COLUMN model_version TEXT DEFAULT 'v1.0.0';")
+        if existing_cols and "rf_prob" not in existing_cols:
+            cursor.execute("ALTER TABLE assessments ADD COLUMN rf_prob REAL;")
 
         # Indexes for fast querying
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_assessments_patient_id ON assessments(patient_id);")
@@ -200,6 +204,135 @@ def init_db(db_path: Optional[str] = None) -> None:
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_id ON audit_logs(user_id);")
+
+        # 5. RAG Document Governance Table (Chief Doctor Authorization Gatekeeper)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS rag_documents (
+                doc_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT NOT NULL UNIQUE,
+                original_filename TEXT NOT NULL,
+                title TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                file_size_bytes INTEGER NOT NULL,
+                file_hash_sha256 TEXT NOT NULL,
+                uploaded_by_id INTEGER,
+                uploaded_by_name TEXT,
+                review_status TEXT NOT NULL DEFAULT 'pending_approval' CHECK(review_status IN ('pending_approval', 'approved', 'rejected')),
+                reviewed_by_id INTEGER,
+                reviewed_by_name TEXT,
+                review_notes TEXT,
+                passages_count INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                reviewed_at TIMESTAMP,
+                FOREIGN KEY (uploaded_by_id) REFERENCES users(user_id) ON DELETE SET NULL,
+                FOREIGN KEY (reviewed_by_id) REFERENCES users(user_id) ON DELETE SET NULL
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_docs_status ON rag_documents(review_status);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_docs_filename ON rag_documents(filename);")
+
+        # 6. Persistent Chat Sessions Table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS chat_sessions (
+                session_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                username TEXT NOT NULL,
+                title TEXT NOT NULL,
+                patient_id TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE CASCADE
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_id ON chat_sessions(user_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_sessions_updated_at ON chat_sessions(updated_at);")
+
+        # 7. Turn-by-Turn Chat Messages Table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS chat_messages (
+                message_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                citations_json TEXT,
+                synthesis_engine TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id) ON DELETE CASCADE
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_session_id ON chat_messages(session_id);")
+
+        # 8. RAG Query Telemetry & Audit Logs Table
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS rag_query_logs (
+                log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                username TEXT,
+                session_id TEXT,
+                query_text TEXT NOT NULL,
+                response_text TEXT NOT NULL,
+                synthesis_engine TEXT NOT NULL,
+                citation_valid INTEGER NOT NULL DEFAULT 1,
+                fallback_reason TEXT,
+                retrieved_passages_count INTEGER DEFAULT 0,
+                sources_cited_json TEXT,
+                latency_ms REAL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL,
+                FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id) ON DELETE SET NULL
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_created_at ON rag_query_logs(created_at);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_engine ON rag_query_logs(synthesis_engine);")
+
+        # 9. Certified Patient Laboratory Reports Table (Lab Staff Workstation)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS lab_reports (
+                report_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                report_number TEXT NOT NULL UNIQUE,
+                patient_id TEXT NOT NULL,
+                patient_name TEXT NOT NULL,
+                technician_id INTEGER,
+                technician_name TEXT,
+                sample_type TEXT DEFAULT 'Venous Blood & 24h Urine',
+                collection_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                reporting_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                validation_status TEXT DEFAULT 'Certified',
+                
+                -- Clinical Biomarkers
+                age REAL,
+                sex TEXT,
+                ceruloplasmin_level REAL,
+                copper_blood_serum REAL,
+                free_copper_blood_serum REAL,
+                copper_urine REAL,
+                alt REAL,
+                ast REAL,
+                total_bilirubin REAL,
+                albumin REAL,
+                alkaline_phosphatase_alp REAL,
+                prothrombin_time_inr REAL,
+                gamma_glutamyl_transferase_ggt REAL,
+                kayser_fleischer_rings INTEGER,
+                neurological_symptoms_score REAL,
+                psychiatric_symptoms INTEGER,
+                cognitive_function_score REAL,
+                family_history INTEGER,
+                atb7b_gene_mutation INTEGER,
+                region TEXT,
+                socioeconomic_status TEXT,
+                alcohol_use TEXT,
+                bmi REAL,
+                
+                specimen_notes TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE,
+                FOREIGN KEY (technician_id) REFERENCES users(user_id) ON DELETE SET NULL
+            );
+        """)
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_reports_patient ON lab_reports(patient_id);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_reports_number ON lab_reports(report_number);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_reports_created ON lab_reports(created_at);")
 
         conn.commit()
     logger.info("Database initialized successfully at: %s", target_path)
@@ -321,6 +454,42 @@ def get_patient_by_id(patient_id: str, db_path: Optional[str] = None) -> Optiona
         if not row:
             return None
         return dict(row)
+
+
+def delete_patient(patient_id: str, db_path: Optional[str] = None) -> bool:
+    """
+    Permanently deletes a patient record from SQLite along with all cascaded entities:
+    - Certified lab reports in lab_reports
+    - Historical diagnostic assessments in assessments
+    - Cleans up patient association in chat_sessions (sets patient_id = NULL)
+    - Deletes baseline patient profile in patients
+    
+    Returns True if the patient existed and was successfully deleted, False otherwise.
+    All operations are executed within a single transaction with rollback on failure.
+    """
+    if not patient_id or not patient_id.strip():
+        return False
+        
+    pid = patient_id.strip()
+    target_path = db_path or DEFAULT_DB_PATH
+    
+    with open_db(target_path) as conn:
+        cursor = conn.cursor()
+        
+        # Check patient existence
+        cursor.execute("SELECT patient_id, patient_name FROM patients WHERE patient_id = ?;", (pid,))
+        patient = cursor.fetchone()
+        if not patient:
+            return False
+            
+        # Clean up cascaded entities explicitly to guarantee integrity regardless of PRAGMA foreign_keys state
+        cursor.execute("DELETE FROM lab_reports WHERE patient_id = ?;", (pid,))
+        cursor.execute("DELETE FROM assessments WHERE patient_id = ?;", (pid,))
+        cursor.execute("UPDATE chat_sessions SET patient_id = NULL WHERE patient_id = ?;", (pid,))
+        cursor.execute("DELETE FROM patients WHERE patient_id = ?;", (pid,))
+        
+        conn.commit()
+        return True
 
 
 def get_all_patients(
@@ -488,11 +657,12 @@ def save_assessment(
         mb = prediction_results.get("model_breakdown") or {}
         bilstm_prob = mb.get("bilstm")
         svm_prob = mb.get("svm")
+        rf_prob = mb.get("rf")
         logreg_prob = mb.get("logreg")
 
         # Create structured JSON snapshot of inputs for exact auditability
         inputs_json = json.dumps(clinical_inputs, default=str)
-        model_ver = prediction_results.get("model_version") or "v2.0.0-calibrated"
+        model_ver = prediction_results.get("model_version") or "v3.0.0-calibrated"
 
         cols.extend([
             "prediction_text", "prediction_label", "probability",
@@ -507,6 +677,14 @@ def save_assessment(
             leipzig, shap_path, inputs_json,
             model_ver
         ])
+
+        # Check if rf_prob column exists in schema
+        cursor.execute("PRAGMA table_info(assessments);")
+        existing_cols = [row[1] for row in cursor.fetchall()]
+        if "rf_prob" in existing_cols:
+            cols.append("rf_prob")
+            placeholders.append("?")
+            values.append(rf_prob)
 
         sql = f"INSERT INTO assessments ({', '.join(cols)}) VALUES ({', '.join(placeholders)});"
         cursor.execute(sql, values)
@@ -813,24 +991,60 @@ def change_user_password(
         return True, "Password changed successfully."
 
 
+def ensure_default_accounts(db_path: Optional[str] = None) -> None:
+    """
+    Ensures standard clinical system accounts exist with authorized default credentials:
+    - clinician: Clinician123! (role: clinician)
+    - admin: ChiefDoctor123! (role: admin)
+    - lab_staff: Labstaff123! (role: lab_staff)
+    """
+    defaults = [
+        ("clinician", "Clinician123!", "Dr. Clinician", "clinician"),
+        ("admin", "ChiefDoctor123!", "Chief Doctor Admin", "admin"),
+        ("lab_staff", "Labstaff123!", "Laboratory Staff", "lab_staff"),
+    ]
+    target_path = db_path or DEFAULT_DB_PATH
+    for uname, pwd, name, role in defaults:
+        u = get_user_by_username(uname, db_path=target_path)
+        if not u:
+            try:
+                create_user(
+                    username=uname,
+                    password=pwd,
+                    full_name=name,
+                    role=role,
+                    db_path=target_path,
+                    must_change_password=0
+                )
+            except Exception as e:
+                logger.warning("Could not auto-create default user %s: %s", uname, e)
+        else:
+            if u.get("is_active") == 0:
+                set_user_active_status(u["user_id"], is_active=True, db_path=target_path)
+            if not verify_user_credentials(uname, pwd, db_path=target_path):
+                reset_user_password(u["user_id"], pwd, db_path=target_path, must_change_password=False)
+
+
 # ==============================================================================
 # AUDIT LOGGING HELPERS
 # ==============================================================================
 
 def log_audit_event(
-    action: str,
-    status: str,
+    action: Optional[str] = None,
+    status: str = "SUCCESS",
     username: Optional[str] = None,
     user_id: Optional[int] = None,
     resource_id: Optional[str] = None,
     ip_address: Optional[str] = None,
     details: Optional[str] = None,
-    db_path: Optional[str] = None
+    db_path: Optional[str] = None,
+    **kwargs
 ) -> int:
     """
     Records an immutable audit event in SQLite.
     Never pass plaintext passwords or raw clinical biomarkers to details.
     """
+    actual_action = action or kwargs.get("event_type") or "UNKNOWN_ACTION"
     target_path = db_path or DEFAULT_DB_PATH
     try:
         with open_db(target_path) as conn:
@@ -838,7 +1052,7 @@ def log_audit_event(
             cursor.execute("""
                 INSERT INTO audit_logs (user_id, username, action, resource_id, ip_address, status, details)
                 VALUES (?, ?, ?, ?, ?, ?, ?);
-            """, (user_id, username, action, resource_id, ip_address, status, details))
+            """, (user_id, username, actual_action, resource_id, ip_address, status, details))
             conn.commit()
             return cursor.lastrowid
     except Exception as e:
@@ -855,4 +1069,987 @@ def get_recent_audit_logs(limit: int = 100, db_path: Optional[str] = None) -> Li
             FROM audit_logs ORDER BY created_at DESC, log_id DESC LIMIT ?;
         """, (limit,))
         return [dict(r) for r in cursor.fetchall()]
+
+
+# ==============================================================================
+# RAG DOCUMENT GOVERNANCE (CHIEF DOCTOR AUTHORIZATION GATEKEEPER)
+# ==============================================================================
+
+def create_rag_document_submission(
+    filename_or_data: Any,
+    original_filename: Optional[str] = None,
+    title: Optional[str] = None,
+    file_path: Optional[str] = None,
+    file_size_bytes: Optional[int] = None,
+    file_hash_sha256: Optional[str] = None,
+    uploaded_by_id: Optional[int] = None,
+    uploaded_by_name: Optional[str] = None,
+    db_path: Optional[str] = None
+) -> int:
+    """Inserts a new clinician document submission in 'pending_approval' status."""
+    if isinstance(filename_or_data, dict):
+        d = filename_or_data
+        fn = d.get("filename")
+        orig_fn = d.get("original_filename", fn)
+        t = d.get("title", fn)
+        fp = d.get("file_path")
+        fsz = d.get("file_size_bytes", 0)
+        fhash = d.get("file_hash_sha256")
+        uid = d.get("uploaded_by_id")
+        uname = d.get("uploaded_by_name")
+        target_db = db_path or d.get("db_path")
+    else:
+        fn = filename_or_data
+        orig_fn = original_filename
+        t = title
+        fp = file_path
+        fsz = file_size_bytes
+        fhash = file_hash_sha256
+        uid = uploaded_by_id
+        uname = uploaded_by_name
+        target_db = db_path
+
+    with open_db(target_db) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO rag_documents (
+                filename, original_filename, title, file_path, file_size_bytes,
+                file_hash_sha256, uploaded_by_id, uploaded_by_name, review_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval');
+        """, (
+            fn, orig_fn, t, fp, fsz,
+            fhash, uid, uname
+        ))
+        conn.commit()
+        return cursor.lastrowid
+
+
+def get_rag_documents(
+    status: Optional[str] = None,
+    db_path: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Retrieves RAG documents, optionally filtered by review_status ('pending_approval', 'approved', 'rejected')."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        if status:
+            cursor.execute("""
+                SELECT * FROM rag_documents WHERE review_status = ? ORDER BY created_at DESC;
+            """, (status,))
+        else:
+            cursor.execute("""
+                SELECT * FROM rag_documents ORDER BY created_at DESC;
+            """)
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def get_rag_document_by_id(doc_id: int, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Retrieves a single RAG document record by doc_id."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM rag_documents WHERE doc_id = ?;", (doc_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_rag_document_status(
+    doc_id: int,
+    status: str,
+    reviewed_by_id: Optional[int] = None,
+    reviewed_by_name: Optional[str] = None,
+    review_notes: Optional[str] = None,
+    passages_count: Optional[int] = None,
+    db_path: Optional[str] = None
+) -> bool:
+    """Updates review_status ('approved' or 'rejected') with Chief Doctor review metadata."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        if passages_count is not None:
+            cursor.execute("""
+                UPDATE rag_documents
+                SET review_status = ?, reviewed_by_id = ?, reviewed_by_name = ?,
+                    review_notes = ?, passages_count = ?, reviewed_at = CURRENT_TIMESTAMP
+                WHERE doc_id = ?;
+            """, (status, reviewed_by_id, reviewed_by_name, review_notes, passages_count, doc_id))
+        else:
+            cursor.execute("""
+                UPDATE rag_documents
+                SET review_status = ?, reviewed_by_id = ?, reviewed_by_name = ?,
+                    review_notes = ?, reviewed_at = CURRENT_TIMESTAMP
+                WHERE doc_id = ?;
+            """, (status, reviewed_by_id, reviewed_by_name, review_notes, doc_id))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+# ==============================================================================
+# MULTI-SESSION PERSISTENT CHAT DATABASE LAYER
+# ==============================================================================
+
+def create_or_get_chat_session(
+    session_id: str,
+    user_id: int,
+    username: str,
+    title: str = "New Consultation",
+    patient_id: Optional[str] = None,
+    db_path: Optional[str] = None
+) -> Dict[str, Any]:
+    """Retrieves an existing chat session or creates a new persistent session."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM chat_sessions WHERE session_id = ?;", (session_id,))
+        row = cursor.fetchone()
+        if row:
+            return dict(row)
+
+        cursor.execute("""
+            INSERT INTO chat_sessions (session_id, user_id, username, title, patient_id)
+            VALUES (?, ?, ?, ?, ?);
+        """, (session_id, user_id, username, title, patient_id))
+        conn.commit()
+        cursor.execute("SELECT * FROM chat_sessions WHERE session_id = ?;", (session_id,))
+        return dict(cursor.fetchone())
+
+
+def get_user_chat_sessions(
+    user_id: int,
+    db_path: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Retrieves all chat sessions for a specific user, sorted newest first."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT s.*, 
+                   (SELECT COUNT(*) FROM chat_messages m WHERE m.session_id = s.session_id) AS message_count
+            FROM chat_sessions s
+            WHERE s.user_id = ?
+            ORDER BY s.updated_at DESC, s.created_at DESC;
+        """, (user_id,))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def get_chat_session_by_id(session_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Retrieves a single chat session by session_id."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM chat_sessions WHERE session_id = ?;", (session_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def update_chat_session_title(session_id: str, title: str, db_path: Optional[str] = None) -> bool:
+    """Updates the title of a chat session."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            UPDATE chat_sessions
+            SET title = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE session_id = ?;
+        """, (title, session_id))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+def add_chat_message(
+    session_id: str,
+    role: str,
+    content: str,
+    citations_json: Optional[str] = None,
+    synthesis_engine: Optional[str] = None,
+    db_path: Optional[str] = None
+) -> int:
+    """Appends a turn (user or assistant) to the persistent chat session and bumps updated_at."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO chat_messages (session_id, role, content, citations_json, synthesis_engine)
+            VALUES (?, ?, ?, ?, ?);
+        """, (session_id, role, content, citations_json, synthesis_engine))
+        cursor.execute("""
+            UPDATE chat_sessions SET updated_at = CURRENT_TIMESTAMP WHERE session_id = ?;
+        """, (session_id,))
+        conn.commit()
+        return cursor.lastrowid
+
+
+def get_chat_session_messages(
+    session_id: str,
+    db_path: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Retrieves all chronologically ordered messages in a chat session."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM chat_messages WHERE session_id = ? ORDER BY created_at ASC, message_id ASC;
+        """, (session_id,))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def delete_chat_session(
+    session_id: str,
+    user_id: Optional[int] = None,
+    db_path: Optional[str] = None
+) -> bool:
+    """Deletes a chat session and cascades deletion of its messages."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        if user_id:
+            cursor.execute("DELETE FROM chat_sessions WHERE session_id = ? AND user_id = ?;", (session_id, user_id))
+        else:
+            cursor.execute("DELETE FROM chat_sessions WHERE session_id = ?;", (session_id,))
+        conn.commit()
+        return cursor.rowcount > 0
+
+
+# ==============================================================================
+# RAG QUERY TELEMETRY & OBSERVABILITY
+# ==============================================================================
+
+def log_rag_query(
+    query_text: str,
+    response_text: str,
+    synthesis_engine: str,
+    citation_valid: int = 1,
+    fallback_reason: Optional[str] = None,
+    retrieved_passages_count: int = 0,
+    sources_cited_json: Optional[str] = None,
+    latency_ms: Optional[float] = None,
+    user_id: Optional[int] = None,
+    username: Optional[str] = None,
+    session_id: Optional[str] = None,
+    db_path: Optional[str] = None
+) -> int:
+    """Records real-time RAG query telemetry for the observability dashboard."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            INSERT INTO rag_query_logs (
+                user_id, username, session_id, query_text, response_text,
+                synthesis_engine, citation_valid, fallback_reason,
+                retrieved_passages_count, sources_cited_json, latency_ms
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        """, (
+            user_id, username, session_id, query_text, response_text,
+            synthesis_engine, citation_valid, fallback_reason,
+            retrieved_passages_count, sources_cited_json, latency_ms
+        ))
+        conn.commit()
+        return cursor.lastrowid
+
+
+def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Calculates aggregate quality and performance metrics for the RAG monitor dashboard."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT 
+                COUNT(*) AS total_queries,
+                SUM(CASE WHEN citation_valid = 1 THEN 1 ELSE 0 END) AS valid_citations,
+                SUM(CASE WHEN synthesis_engine = 'extractive' THEN 1 ELSE 0 END) AS fallback_count,
+                SUM(CASE WHEN synthesis_engine = 'gemini' THEN 1 ELSE 0 END) AS gemini_count,
+                AVG(latency_ms) AS avg_latency_ms
+            FROM rag_query_logs;
+        """)
+        row = cursor.fetchone()
+        total = row["total_queries"] or 0
+        valid = row["valid_citations"] or 0
+        fallbacks = row["fallback_count"] or 0
+        gemini = row["gemini_count"] or 0
+        avg_latency = round(row["avg_latency_ms"] or 0.0, 1)
+
+        pass_rate = round((valid / total) * 100, 1) if total > 0 else 100.0
+        fallback_rate = round((fallbacks / total) * 100, 1) if total > 0 else 0.0
+
+        # Query guideline citations distribution
+        cursor.execute("""
+            SELECT sources_cited_json FROM rag_query_logs WHERE sources_cited_json IS NOT NULL;
+        """)
+        guideline_counts = {"AASLD": 0, "EASL-ERN": 0, "NIH": 0, "INASL/CPG": 0, "Other": 0}
+        for log_row in cursor.fetchall():
+            try:
+                sources = json.loads(log_row[0]) if log_row[0] else []
+                for s in sources:
+                    src_str = s.get("source", "").lower() if isinstance(s, dict) else str(s).lower()
+                    if "aasld" in src_str:
+                        guideline_counts["AASLD"] += 1
+                    elif "easl" in src_str:
+                        guideline_counts["EASL-ERN"] += 1
+                    elif "nih" in src_str:
+                        guideline_counts["NIH"] += 1
+                    elif "clinical practice" in src_str or "inasl" in src_str:
+                        guideline_counts["INASL/CPG"] += 1
+                    else:
+                        guideline_counts["Other"] += 1
+            except Exception:
+                pass
+
+        return {
+            "total_queries": total,
+            "valid_citations": valid,
+            "pass_rate_pct": pass_rate,
+            "fallback_count": fallbacks,
+            "fallback_rate_pct": fallback_rate,
+            "gemini_count": gemini,
+            "avg_latency_ms": avg_latency,
+            "guideline_counts": guideline_counts
+        }
+
+
+def get_recent_rag_queries(
+    limit: int = 50,
+    offset: int = 0,
+    db_path: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Retrieves paginated recent RAG queries with telemetry."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM rag_query_logs ORDER BY created_at DESC, log_id DESC LIMIT ? OFFSET ?;
+        """, (limit, offset))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+# ==============================================================================
+# LABORATORY WORKSTATION & LONGITUDINAL PATIENT COMPARISON
+# ==============================================================================
+
+def _generate_next_lab_report_number(cursor: sqlite3.Cursor) -> str:
+    """Helper to compute sequential lab report accession numbers (e.g., LAB-2026-0001)."""
+    current_year = datetime.now().year
+    prefix = f"LAB-{current_year}-"
+    cursor.execute("SELECT report_number FROM lab_reports WHERE report_number LIKE ? ORDER BY report_id DESC LIMIT 1;", (f"{prefix}%",))
+    row = cursor.fetchone()
+    if row and row["report_number"]:
+        try:
+            last_seq = int(row["report_number"].split("-")[-1])
+            next_seq = last_seq + 1
+        except Exception:
+            next_seq = 1
+    else:
+        next_seq = 1
+    return f"{prefix}{next_seq:04d}"
+
+
+def create_lab_report(
+    data: Dict[str, Any],
+    db_path: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Creates and persists a certified patient laboratory report.
+    Guarantees patient registration / update in patients table.
+    Enforces HIPAA audit trail logging.
+    """
+    patient_id = (data.get("patient_id") or "").strip()
+    patient_name = (data.get("patient_name") or "").strip() or "Anonymous Patient"
+
+    target_path = db_path or DEFAULT_DB_PATH
+    conn = get_db_connection(target_path)
+
+    try:
+        cursor = conn.cursor()
+
+        # If patient_id was not explicitly passed, generate next sequential ID
+        if not patient_id:
+            patient_id = _compute_next_id_from_cursor(cursor)
+
+        # 1. Ensure patient exists in patients table
+        cursor.execute("SELECT patient_id FROM patients WHERE patient_id = ?;", (patient_id,))
+        existing_patient = cursor.fetchone()
+        if not existing_patient:
+            cursor.execute("""
+                INSERT INTO patients (patient_id, patient_name, age, sex, region, ses, bmi, alcohol_use)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """, (
+                patient_id,
+                patient_name,
+                data.get("age"),
+                data.get("sex"),
+                data.get("region"),
+                data.get("ses") or data.get("socioeconomic_status"),
+                data.get("bmi"),
+                str(data.get("alcohol_use")) if data.get("alcohol_use") is not None else None
+            ))
+        else:
+            # Update baseline demographics if provided
+            cursor.execute("""
+                UPDATE patients SET
+                    patient_name = COALESCE(?, patient_name),
+                    age = COALESCE(?, age),
+                    sex = COALESCE(?, sex),
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE patient_id = ?;
+            """, (patient_name, data.get("age"), data.get("sex"), patient_id))
+
+        # 2. Generate unique report accession number
+        report_num = _generate_next_lab_report_number(cursor)
+
+        # 3. Insert lab report
+        cursor.execute("""
+            INSERT INTO lab_reports (
+                report_number, patient_id, patient_name, technician_id, technician_name,
+                sample_type, validation_status,
+                age, sex, ceruloplasmin_level, copper_blood_serum, free_copper_blood_serum,
+                copper_urine, alt, ast, total_bilirubin, albumin, alkaline_phosphatase_alp,
+                prothrombin_time_inr, gamma_glutamyl_transferase_ggt, kayser_fleischer_rings,
+                neurological_symptoms_score, psychiatric_symptoms, cognitive_function_score,
+                family_history, atb7b_gene_mutation, region, socioeconomic_status,
+                alcohol_use, bmi, specimen_notes
+            ) VALUES (
+                ?, ?, ?, ?, ?,
+                ?, ?,
+                ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?,
+                ?, ?, ?, ?,
+                ?, ?, ?
+            );
+        """, (
+            report_num,
+            patient_id,
+            patient_name,
+            data.get("technician_id"),
+            data.get("technician_name") or "Lab Technician",
+            data.get("sample_type", "Venous Blood & 24h Urine"),
+            data.get("validation_status", "Certified"),
+            data.get("age"),
+            data.get("sex"),
+            data.get("ceruloplasmin_level"),
+            data.get("copper_blood_serum"),
+            data.get("free_copper_blood_serum"),
+            data.get("copper_urine"),
+            data.get("alt"),
+            data.get("ast"),
+            data.get("total_bilirubin"),
+            data.get("albumin"),
+            data.get("alkaline_phosphatase_alp"),
+            data.get("prothrombin_time_inr"),
+            data.get("gamma_glutamyl_transferase_ggt"),
+            data.get("kayser_fleischer_rings"),
+            data.get("neurological_symptoms_score"),
+            data.get("psychiatric_symptoms"),
+            data.get("cognitive_function_score"),
+            data.get("family_history"),
+            data.get("atb7b_gene_mutation"),
+            data.get("region"),
+            data.get("socioeconomic_status") or data.get("ses"),
+            str(data.get("alcohol_use")) if data.get("alcohol_use") is not None else None,
+            data.get("bmi"),
+            data.get("specimen_notes")
+        ))
+
+        report_id = cursor.lastrowid
+        conn.commit()
+
+        # Audit event
+        log_audit_event(
+            action="LAB_REPORT_CREATED",
+            status="SUCCESS",
+            user_id=data.get("technician_id"),
+            username=data.get("technician_name") or "lab_staff",
+            details=f"Generated certified laboratory report #{report_num} for patient {patient_id} ({patient_name})",
+            db_path=target_path
+        )
+
+        return get_lab_report_by_id(report_id, db_path=target_path)
+    except Exception as e:
+        conn.rollback()
+        logger.exception("Failed to create lab report for patient %s: %s", patient_id, e)
+        raise
+    finally:
+        conn.close()
+
+
+def get_lab_reports(
+    patient_id: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+    db_path: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Retrieves list of lab reports, optionally filtered by patient_id."""
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        if patient_id and patient_id.strip():
+            cursor.execute("""
+                SELECT * FROM lab_reports 
+                WHERE patient_id = ? 
+                ORDER BY collection_date DESC, report_id DESC 
+                LIMIT ? OFFSET ?;
+            """, (patient_id.strip(), limit, offset))
+        else:
+            cursor.execute("""
+                SELECT * FROM lab_reports 
+                ORDER BY collection_date DESC, report_id DESC 
+                LIMIT ? OFFSET ?;
+            """, (limit, offset))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+def get_lab_report_by_id(report_id: int, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Retrieves an individual certified laboratory report by report_id."""
+    if not report_id:
+        return None
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT * FROM lab_reports WHERE report_id = ?;", (report_id,))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_latest_lab_report_for_patient(patient_id: str, db_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Retrieves the most recent verified lab report for 1-click clinical assessment pre-fill."""
+    if not patient_id:
+        return None
+    with open_db(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT * FROM lab_reports 
+            WHERE patient_id = ? 
+            ORDER BY collection_date DESC, report_id DESC 
+            LIMIT 1;
+        """, (patient_id.strip(),))
+        row = cursor.fetchone()
+        return dict(row) if row else None
+
+
+def get_patient_comparison_data(
+    patient_id: str,
+    id1: int,
+    id2: int,
+    comparison_type: str = "assessments",
+    db_path: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Computes side-by-side longitudinal parameter deltas, percentage changes,
+    and therapeutic trajectory between two assessment or lab records for the same patient.
+    """
+    if not patient_id:
+        raise ValueError("Missing patient_id for longitudinal comparison.")
+
+    target_path = db_path or DEFAULT_DB_PATH
+    patient = get_patient_by_id(patient_id, db_path=target_path)
+    if not patient:
+        raise ValueError(f"Patient {patient_id} not found.")
+
+    is_assessment = comparison_type in ("assessment", "assessments")
+
+    # Safe integer parsing
+    int_id1 = None
+    int_id2 = None
+    try:
+        if id1 is not None:
+            int_id1 = int(id1)
+    except (ValueError, TypeError):
+        pass
+    try:
+        if id2 is not None:
+            int_id2 = int(id2)
+    except (ValueError, TypeError):
+        pass
+
+    if is_assessment:
+        history = get_patient_history(patient_id, db_path=target_path)
+        if (not int_id1 or not int_id2) and len(history) >= 2:
+            # history is sorted newest first
+            int_id1 = history[-1]["assessment_id"]
+            int_id2 = history[0]["assessment_id"]
+        rec1 = get_assessment_by_id(int_id1, db_path=target_path) if int_id1 else None
+        rec2 = get_assessment_by_id(int_id2, db_path=target_path) if int_id2 else None
+    else:
+        reports = get_lab_reports(patient_id=patient_id, db_path=target_path)
+        if (not int_id1 or not int_id2) and len(reports) >= 2:
+            int_id1 = reports[-1]["report_id"]
+            int_id2 = reports[0]["report_id"]
+        rec1 = get_lab_report_by_id(int_id1, db_path=target_path) if int_id1 else None
+        rec2 = get_lab_report_by_id(int_id2, db_path=target_path) if int_id2 else None
+
+    if not rec1 or not rec2:
+        raise ValueError("Both comparison records must exist in the database.")
+
+    # Chronological sort: earlier record is baseline (t1), later is follow-up (t2)
+    date_key = "created_at" if is_assessment else "collection_date"
+    date1 = str(rec1.get(date_key) or "")
+    date2 = str(rec2.get(date_key) or "")
+
+    if date1 > date2:
+        baseline, followup = rec2, rec1
+        base_id, follow_id = int_id2, int_id1
+        base_date, follow_date = date2, date1
+    else:
+        baseline, followup = rec1, rec2
+        base_id, follow_id = int_id1, int_id2
+        base_date, follow_date = date1, date2
+
+    # Track biological biomarkers with clinical units and interpretation direction
+    BIOMARKER_SPECS = [
+        ("Ceruloplasmin Level", "ceruloplasmin_level", "mg/dL", "20.0 – 40.0", False),
+        ("Copper in Urine (24h)", "copper_urine", "µg/24h", "< 40.0", True),
+        ("Free Copper in Serum", "free_copper_blood_serum", "µg/dL", "5.0 – 15.0", True),
+        ("Copper in Blood Serum", "copper_blood_serum", "µg/dL", "70.0 – 140.0", True),
+        ("ALT (SGPT)", "alt", "U/L", "7.0 – 56.0", True),
+        ("AST (SGOT)", "ast", "U/L", "10.0 – 40.0", True),
+        ("Total Bilirubin", "total_bilirubin", "mg/dL", "0.1 – 1.2", True),
+        ("Serum Albumin", "albumin", "g/dL", "3.5 – 5.0", False),
+        ("Alkaline Phosphatase (ALP)", "alkaline_phosphatase_alp", "U/L", "44.0 – 147.0", True),
+        ("Prothrombin Time (INR)", "prothrombin_time_inr", "Ratio", "0.8 – 1.1", True),
+        ("GGT", "gamma_glutamyl_transferase_ggt", "U/L", "9.0 – 48.0", True),
+        ("Neurological Score", "neurological_symptoms_score", "Score (0-10)", "0 (Normal)", True),
+        ("Cognitive Score", "cognitive_function_score", "Score (0-10)", "0 (Normal)", True)
+    ]
+
+    matrix = []
+    improved_count = 0
+    worsened_count = 0
+
+    for label, col, unit, ref_range, lower_is_better in BIOMARKER_SPECS:
+        v1 = baseline.get(col)
+        v2 = followup.get(col)
+
+        if v1 is None and v2 is None:
+            continue
+
+        try:
+            f1 = float(v1) if v1 is not None else None
+            f2 = float(v2) if v2 is not None else None
+        except (ValueError, TypeError):
+            f1, f2 = None, None
+
+        if f1 is not None and f2 is not None:
+            delta = round(f2 - f1, 2)
+            pct = round(((f2 - f1) / abs(f1)) * 100, 1) if f1 != 0 else 0.0
+
+            if abs(delta) < 0.01:
+                status = "stable"
+                status_label = "Stable"
+                status_badge = "badge-neutral"
+                icon = "▬"
+            elif (delta < 0 and lower_is_better) or (delta > 0 and not lower_is_better):
+                status = "improved"
+                status_label = "Improving"
+                status_badge = "badge-improved"
+                icon = "▼" if lower_is_better else "▲"
+                improved_count += 1
+            else:
+                status = "worsened"
+                status_label = "Elevated"
+                status_badge = "badge-worsened"
+                icon = "▲" if lower_is_better else "▼"
+                worsened_count += 1
+        else:
+            delta, pct = None, None
+            status, status_label, status_badge, icon = "unknown", "N/A", "badge-neutral", "—"
+
+        matrix.append({
+            "label": label,
+            "unit": unit,
+            "reference_range": ref_range,
+            "baseline_val": v1,
+            "followup_val": v2,
+            "delta": delta,
+            "pct_change": pct,
+            "status": status,
+            "status_label": status_label,
+            "status_badge": status_badge,
+            "icon": icon
+        })
+
+    # Summary Trajectory Text
+    u_copper_drop = False
+    for m in matrix:
+        if "Urine" in m["label"] and m["status"] == "improved":
+            u_copper_drop = True
+
+    if improved_count > worsened_count and u_copper_drop:
+        overall_trend = "Therapeutic Response Confirmed"
+        overall_badge = "badge-improved"
+        clinical_synthesis = (
+            "Marked therapeutic response: Reduction in 24-hour urinary copper excretion and normalization of hepatic enzymes "
+            "indicates effective decoppering and clinical response to prescribed chelation / zinc maintenance therapy."
+        )
+    elif worsened_count > improved_count:
+        overall_trend = "Elevated Biomarkers / Disease Activity"
+        overall_badge = "badge-worsened"
+        clinical_synthesis = (
+            "Caution: Biomarker trajectories demonstrate increased copper accumulation or hepatic enzyme elevation. "
+            "Review patient medication compliance, dosage adequacy, or intercurrent hepatic stress."
+        )
+    else:
+        overall_trend = "Stable Longitudinal Baseline"
+        overall_badge = "badge-neutral"
+        clinical_synthesis = (
+            "Longitudinal parameters demonstrate stable clinical baseline between the two evaluation periods."
+        )
+
+    return {
+        "patient": patient,
+        "comparison_type": comparison_type,
+        "baseline": {
+            "id": base_id,
+            "date": base_date[:16] if base_date else "Baseline",
+            "prediction_text": baseline.get("prediction_text"),
+            "probability": baseline.get("probability"),
+            "leipzig_score": baseline.get("leipzig_score"),
+            "report_number": baseline.get("report_number")
+        },
+        "followup": {
+            "id": follow_id,
+            "date": follow_date[:16] if follow_date else "Follow-up",
+            "prediction_text": followup.get("prediction_text"),
+            "probability": followup.get("probability"),
+            "leipzig_score": followup.get("leipzig_score"),
+            "report_number": followup.get("report_number")
+        },
+        "matrix": matrix,
+        "improved_count": improved_count,
+        "worsened_count": worsened_count,
+        "overall_trend": overall_trend,
+        "overall_badge": overall_badge,
+        "clinical_synthesis": clinical_synthesis
+    }
+
+
+# ==============================================================================
+# CHIEF DOCTOR GOVERNANCE & SYSTEM OBSERVABILITY HELPERS
+# ==============================================================================
+
+def get_system_health_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Computes real-time system metrics, table row counts, SQLite database file size,
+    and storage health for Chief Doctor system monitoring.
+    """
+    target_path = db_path or DEFAULT_DB_PATH
+    db_size_bytes = 0
+    if os.path.exists(target_path):
+        db_size_bytes = os.path.getsize(target_path)
+    
+    db_size_kb = round(db_size_bytes / 1024, 2)
+    db_size_mb = round(db_size_bytes / (1024 * 1024), 2)
+
+    with open_db(target_path) as conn:
+        cursor = conn.cursor()
+        
+        # Table counts
+        def _count(table: str) -> int:
+            try:
+                cursor.execute(f"SELECT COUNT(*) FROM {table};")
+                return cursor.fetchone()[0]
+            except Exception:
+                return 0
+
+        counts = {
+            "users": _count("users"),
+            "patients": _count("patients"),
+            "assessments": _count("assessments"),
+            "rag_documents": _count("rag_documents"),
+            "rag_query_logs": _count("rag_query_logs"),
+            "audit_logs": _count("audit_logs"),
+            "lab_reports": _count("lab_reports"),
+            "chat_sessions": _count("chat_sessions"),
+            "chat_messages": _count("chat_messages")
+        }
+
+        # Role breakdown
+        cursor.execute("SELECT role, COUNT(*) FROM users GROUP BY role;")
+        role_counts = {r[0]: r[1] for r in cursor.fetchall()}
+
+        # Active vs deactivated users
+        cursor.execute("SELECT is_active, COUNT(*) FROM users GROUP BY is_active;")
+        active_counts = {r[0]: r[1] for r in cursor.fetchall()}
+
+        # SQLite integrity check
+        cursor.execute("PRAGMA integrity_check;")
+        integrity_row = cursor.fetchone()
+        integrity_status = integrity_row[0] if integrity_row else "unknown"
+
+        # PRAGMA foreign_keys
+        cursor.execute("PRAGMA foreign_keys;")
+        fk_row = cursor.fetchone()
+        foreign_keys_enabled = bool(fk_row[0]) if fk_row else False
+
+        # SQLite Version
+        cursor.execute("SELECT sqlite_version();")
+        sqlite_ver = cursor.fetchone()[0]
+
+    return {
+        "db_path": target_path,
+        "db_size_bytes": db_size_bytes,
+        "db_size_kb": db_size_kb,
+        "db_size_mb": db_size_mb,
+        "db_integrity": integrity_status,
+        "foreign_keys_enabled": foreign_keys_enabled,
+        "sqlite_version": sqlite_ver,
+        "table_counts": counts,
+        "role_breakdown": role_counts,
+        "active_users_count": active_counts.get(1, 0),
+        "deactivated_users_count": active_counts.get(0, 0),
+        "status": "HEALTHY" if integrity_status == "ok" else "DEGRADED"
+    }
+
+
+def get_filtered_audit_logs(
+    limit: int = 100,
+    offset: int = 0,
+    action: Optional[str] = None,
+    status: Optional[str] = None,
+    username: Optional[str] = None,
+    search: Optional[str] = None,
+    db_path: Optional[str] = None
+) -> Tuple[List[Dict[str, Any]], int]:
+    """
+    Retrieves filterable, searchable, and paginated audit logs for the Chief Doctor.
+    Returns (records, total_matching_count).
+    """
+    target_path = db_path or DEFAULT_DB_PATH
+    conditions = []
+    params: List[Any] = []
+
+    if action:
+        conditions.append("action = ?")
+        params.append(action.strip())
+
+    if status:
+        conditions.append("status = ?")
+        params.append(status.strip())
+
+    if username:
+        conditions.append("username LIKE ?")
+        params.append(f"%{username.strip()}%")
+
+    if search:
+        s = f"%{search.strip()}%"
+        conditions.append("(action LIKE ? OR details LIKE ? OR username LIKE ? OR resource_id LIKE ?)")
+        params.extend([s, s, s, s])
+
+    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
+    with open_db(target_path) as conn:
+        cursor = conn.cursor()
+
+        # Count total matching
+        cursor.execute(f"SELECT COUNT(*) FROM audit_logs {where_clause};", tuple(params))
+        total_count = cursor.fetchone()[0]
+
+        # Fetch page
+        query = f"""
+            SELECT log_id, user_id, username, action, resource_id, ip_address, status, details, created_at
+            FROM audit_logs
+            {where_clause}
+            ORDER BY created_at DESC, log_id DESC
+            LIMIT ? OFFSET ?;
+        """
+        cursor.execute(query, tuple(params + [limit, offset]))
+        records = [dict(r) for r in cursor.fetchall()]
+
+    return records, total_count
+
+
+def export_audit_logs_csv(limit: int = 2000, db_path: Optional[str] = None) -> str:
+    """Generates RFC 4180 compliant CSV string of immutable audit logs."""
+    target_path = db_path or DEFAULT_DB_PATH
+    output = io.StringIO()
+    writer = csv.writer(output, quoting=csv.QUOTE_MINIMAL)
+    writer.writerow(["Log ID", "Timestamp (UTC)", "Actor Username", "Action", "Status", "IP Address", "Resource ID", "Details"])
+
+    with open_db(target_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("""
+            SELECT log_id, created_at, username, action, status, ip_address, resource_id, details
+            FROM audit_logs
+            ORDER BY created_at DESC, log_id DESC
+            LIMIT ?;
+        """, (limit,))
+        for r in cursor.fetchall():
+            writer.writerow([
+                r["log_id"],
+                r["created_at"],
+                r["username"] or "ANONYMOUS",
+                r["action"],
+                r["status"],
+                r["ip_address"] or "N/A",
+                r["resource_id"] or "N/A",
+                (r["details"] or "").replace("\n", " ")
+            ])
+
+    return output.getvalue()
+
+
+def get_admin_overview_metrics(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Computes aggregated high-level KPIs for the Chief Doctor executive overview.
+    Strictly derived from live database records.
+    """
+    target_path = db_path or DEFAULT_DB_PATH
+    with open_db(target_path) as conn:
+        cursor = conn.cursor()
+
+        # 1. Patients total
+        cursor.execute("SELECT COUNT(*) FROM patients;")
+        total_patients = cursor.fetchone()[0]
+
+        # 2. Total assessments & Wilson Positive counts
+        cursor.execute("SELECT COUNT(*), SUM(CASE WHEN prediction_label = 1 THEN 1 ELSE 0 END) FROM assessments;")
+        row_assess = cursor.fetchone()
+        total_assessments = row_assess[0] if row_assess else 0
+        positive_assessments = row_assess[1] if (row_assess and row_assess[1]) else 0
+
+        # 3. High risk patients count (probability >= 0.70)
+        cursor.execute("SELECT COUNT(DISTINCT patient_id) FROM assessments WHERE probability >= 0.70;")
+        high_risk_patients = cursor.fetchone()[0]
+
+        # 4. Registered users breakdown
+        cursor.execute("SELECT COUNT(*), SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) FROM users;")
+        row_users = cursor.fetchone()
+        total_users = row_users[0] if row_users else 0
+        active_users = row_users[1] if (row_users and row_users[1]) else 0
+
+        cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'clinician' AND is_active = 1;")
+        active_clinicians = cursor.fetchone()[0]
+
+        # 5. RAG Guidelines status
+        cursor.execute("""
+            SELECT 
+                SUM(CASE WHEN review_status = 'pending_approval' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN review_status = 'approved' THEN 1 ELSE 0 END),
+                SUM(CASE WHEN review_status = 'rejected' THEN 1 ELSE 0 END)
+            FROM rag_documents;
+        """)
+        row_docs = cursor.fetchone()
+        pending_guidelines = (row_docs[0] or 0) if row_docs else 0
+        approved_guidelines = (row_docs[1] or 0) if row_docs else 0
+        rejected_guidelines = (row_docs[2] or 0) if row_docs else 0
+
+        # 6. Recent security audit events in the past 24 hours
+        cursor.execute("""
+            SELECT COUNT(*) FROM audit_logs 
+            WHERE created_at >= datetime('now', '-1 day');
+        """)
+        events_24h = cursor.fetchone()[0]
+
+        # 7. Recent denied / security warnings in the past 24 hours
+        cursor.execute("""
+            SELECT COUNT(*) FROM audit_logs 
+            WHERE status = 'DENIED' AND created_at >= datetime('now', '-1 day');
+        """)
+        security_warnings_24h = cursor.fetchone()[0]
+
+        # 8. Certified lab reports total
+        cursor.execute("SELECT COUNT(*) FROM lab_reports;")
+        total_lab_reports = cursor.fetchone()[0]
+
+    return {
+        "total_patients": total_patients,
+        "total_assessments": total_assessments,
+        "positive_assessments": positive_assessments,
+        "high_risk_patients": high_risk_patients,
+        "total_users": total_users,
+        "active_users": active_users,
+        "active_clinicians": active_clinicians,
+        "pending_guidelines": pending_guidelines,
+        "approved_guidelines": approved_guidelines,
+        "rejected_guidelines": rejected_guidelines,
+        "events_24h": events_24h,
+        "security_warnings_24h": security_warnings_24h,
+        "total_lab_reports": total_lab_reports
+    }
+
+
 

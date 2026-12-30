@@ -215,15 +215,19 @@ class TestGeminiRAGIntegration(unittest.TestCase):
         self.assertIn("AASLD WD Guidelines.pdf, p. 7", reply)
 
     def test_gemini_valid_citation_accepted(self):
-        """Verifies that a Gemini response with a valid citation matching retrieved passages is accepted."""
+        """Verifies that a Gemini response with a valid grounded inline citation matching retrieved passages is accepted."""
         res = MagicMock()
-        res.text = "Ceruloplasmin is a major copper carrier protein in the blood.\n\nSource: AASLD WD Guidelines.pdf, p. 7"
+        res.text = (
+            "Serum ceruloplasmin is decreased in most patients with Wilson disease, and may be low in "
+            "other conditions including absolute copper deficiency [AASLD WD Guidelines.pdf, p. 7].\n\n"
+            "Source: AASLD WD Guidelines.pdf, p. 7"
+        )
         self.mock_client.models.generate_content.return_value = res
 
         reply = self.assistant.ask_chatbot("What is Ceruloplasmin?")
         self.assertIsNotNone(reply)
         self.assertIn("Source: AASLD WD Guidelines.pdf, p. 7", reply)
-        self.assertIn("Ceruloplasmin is a major copper carrier protein", reply)
+        self.assertIn("Serum ceruloplasmin is decreased in most patients", reply)
 
     def test_gemini_fabricated_page_citation_triggers_fallback(self):
         """Verifies that a fabricated page citation from Gemini triggers the extractive synthesis fallback."""

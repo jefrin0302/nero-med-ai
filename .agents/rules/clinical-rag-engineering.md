@@ -21,9 +21,10 @@
 - Switching between chat sessions must strictly isolate conversation history to prevent context bleed between distinct patient cases or clinical questions.
 
 ## 4. Test State Isolation for Dynamic Knowledge Stores
-- Any unit or integration test that exercises document approval, chunk registration, or modifications to `passages.json` must snapshot the original file and in-memory lists in `setUpClass` and restore them in `tearDownClass`.
+- Any unit or integration test that exercises document approval, chunk registration, or modifications to `passages.json` / `dense_embeddings.npy` must isolate `rag_system.PERSIST_DIR` into a `tempfile.TemporaryDirectory()` (copying production index files if needed) and restore `PERSIST_DIR` plus all in-memory state (`passages`, `_parsed_passages`, `_dense_embeddings`, `approved_docs`) in `tearDownClass` — never mutating production `chroma_db/` files on disk.
 - Tests must clean up all temporary test files in `medical_docs/` and `medical_docs/pending/` upon completion.
-- Vector stores and passage files must remain 100% pure to approved clinical guidelines in production.
+- `chroma_db/passages.json` and `chroma_db/dense_embeddings.npy` must always be updated atomically together, maintain exact row alignment (`len(passages) == embs.shape[0]`), and remain 100% pure to approved clinical guidelines (`APPROVED_PDFS` + `rag_documents` with `review_status = 'approved'`).
+- On Windows, invoke test suites via `python -m pytest` so the workspace root is included in `sys.path`.
 
 ## 5. Mock-Aware Telemetry Wrappers
 - When enriching core RAG methods with telemetry or structured metrics (e.g. `ask_chatbot_with_telemetry`), wrappers must detect if the underlying method has been patched or mocked by test suites (e.g., `hasattr(fn, "side_effect")` or `hasattr(fn, "_mock_name")`).

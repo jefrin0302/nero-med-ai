@@ -389,6 +389,232 @@ class TestLaboratoryDataImport(unittest.TestCase):
         self.assertIn("attachment; filename=wilson_lab_template.docx", res_docx.headers.get("Content-Disposition", ""))
         self.assertGreater(len(res_docx.data), 1000)
 
+    def test_nested_sectioned_json_upload(self):
+        """Supports nested 'sections' JSON records with {value, unit} leaf dicts (e.g., NEUROMED011)."""
+        nested_payload = {
+            "patient_id": "NEUROMED011",
+            "record_type": "Wilson's Disease Diagnosis Record",
+            "data_type": "synthetic",
+            "sections": {
+                "Demographics": {
+                    "Name": {"value": "Lakshmi Nair", "unit": ""},
+                    "Age": {"value": 23, "unit": "years"},
+                    "Sex": {"value": "Male", "unit": ""},
+                    "BMI": {"value": 24.7, "unit": "kg/m²"},
+                    "Geographic Region": {"value": "North", "unit": ""},
+                    "Socioeconomic Status": {"value": "Medium", "unit": ""},
+                },
+                "Lifestyle": {
+                    "Alcohol Use": {"value": "False", "unit": ""},
+                },
+                "Copper Studies": {
+                    "Ceruloplasmin": {"value": 27.5, "unit": "mg/dL"},
+                    "Serum Copper": {"value": 93.2, "unit": "µg/dL"},
+                    "Free Copper": {"value": 9.0, "unit": "µg/dL"},
+                    "24-hour Urine Copper": {"value": 32.9, "unit": "µg/24h"},
+                },
+                "Liver Function": {
+                    "ALT": {"value": 34, "unit": "U/L"},
+                    "AST": {"value": 19, "unit": "U/L"},
+                    "Bilirubin": {"value": 0.7, "unit": "mg/dL"},
+                    "Albumin": {"value": 4.1, "unit": "g/dL"},
+                    "ALP": {"value": 111, "unit": "U/L"},
+                    "INR": {"value": 0.99, "unit": ""},
+                    "GGT": {"value": 42, "unit": "U/L"},
+                },
+                "Clinical Findings": {
+                    "KF Rings": {"value": "Absent", "unit": ""},
+                    "Neurological Score": {"value": 0, "unit": ""},
+                    "Psychiatric Symptoms": {"value": "Absent", "unit": ""},
+                    "Cognitive Score": {"value": 100, "unit": "/100"},
+                },
+                "Genetic / History": {
+                    "Family History": {"value": "Negative", "unit": ""},
+                    "ATP7B Mutation": {"value": "Absent", "unit": ""},
+                },
+            },
+        }
+        res = self.client.post(
+            "/api/upload_lab_file",
+            data={"file": (io.BytesIO(json.dumps(nested_payload).encode("utf-8")), "NEUROMED011.json")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["patient_id"], "NEUROMED011")
+        self.assertEqual(body["patient_name"], "Lakshmi Nair")
+        self.assertEqual(body["imported_count"], len(CANONICAL_FEATURES))
+        self.assertEqual(body["imported_fields"]["Copper in Urine"], 32.9)
+        self.assertEqual(body["imported_fields"]["Total Bilirubin"], 0.7)
+
+    def test_long_format_key_value_csv_upload(self):
+        """Supports long/tidy EAV CSV schemas (patient_id,data_type,no,section,field,value,unit)."""
+        long_csv = "\n".join([
+            "patient_id,data_type,no,section,field,value,unit",
+            "NEUROMED012,synthetic,1,Demographics,Name,Kavitha Selvan,",
+            "NEUROMED012,synthetic,2,Demographics,Age,20,years",
+            "NEUROMED012,synthetic,3,Demographics,Sex,Female,",
+            "NEUROMED012,synthetic,4,Demographics,BMI,30.4,kg/m²",
+            "NEUROMED012,synthetic,5,Demographics,Geographic Region,West,",
+            "NEUROMED012,synthetic,6,Demographics,Socioeconomic Status,High,",
+            "NEUROMED012,synthetic,7,Lifestyle,Alcohol Use,False,",
+            "NEUROMED012,synthetic,8,Copper Studies,Ceruloplasmin,30.7,mg/dL",
+            "NEUROMED012,synthetic,9,Copper Studies,Serum Copper,121.7,µg/dL",
+            "NEUROMED012,synthetic,10,Copper Studies,Free Copper,11.8,µg/dL",
+            "NEUROMED012,synthetic,11,Copper Studies,24-hour Urine Copper,19.2,µg/24h",
+            "NEUROMED012,synthetic,12,Liver Function,ALT,9,U/L",
+            "NEUROMED012,synthetic,13,Liver Function,AST,21,U/L",
+            "NEUROMED012,synthetic,14,Liver Function,Bilirubin,1.0,mg/dL",
+            "NEUROMED012,synthetic,15,Liver Function,Albumin,4.2,g/dL",
+            "NEUROMED012,synthetic,16,Liver Function,ALP,123,U/L",
+            "NEUROMED012,synthetic,17,Liver Function,INR,1.06,",
+            "NEUROMED012,synthetic,18,Liver Function,GGT,22,U/L",
+            "NEUROMED012,synthetic,19,Clinical Findings,KF Rings,Absent,",
+            "NEUROMED012,synthetic,20,Clinical Findings,Neurological Score,0,",
+            "NEUROMED012,synthetic,21,Clinical Findings,Psychiatric Symptoms,Absent,",
+            "NEUROMED012,synthetic,22,Clinical Findings,Cognitive Score,93,/100",
+            "NEUROMED012,synthetic,23,Genetic / History,Family History,Negative,",
+            "NEUROMED012,synthetic,24,Genetic / History,ATP7B Mutation,Absent,",
+        ]).encode("utf-8")
+
+        res = self.client.post(
+            "/api/upload_lab_file",
+            data={"file": (io.BytesIO(long_csv), "NEUROMED012.csv")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["success"])
+        self.assertEqual(body["patient_id"], "NEUROMED012")
+        self.assertEqual(body["patient_name"], "Kavitha Selvan")
+        self.assertEqual(body["imported_count"], len(CANONICAL_FEATURES))
+        self.assertEqual(body["imported_fields"]["Copper in Urine"], 19.2)
+        self.assertEqual(body["imported_fields"]["Cognitive Function Score"], 93.0)
+
+    def test_tabular_multipage_pdf_and_docx_numbered_rows(self):
+        """Supports 4-column numbered section tables (No. | Field | Value | Unit) in both PDF and DOCX."""
+        import docx
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_pdf import PdfPages
+
+        # 1. Word DOCX matching NEUROMED013 structure (with East region)
+        doc = docx.Document()
+        doc.add_paragraph("Patient ID: NEUROMED013 | SYNTHETIC DUMMY DATA")
+        t1 = doc.add_table(rows=1, cols=4)
+        t1.rows[0].cells[0].text = "No."
+        t1.rows[0].cells[1].text = "Field"
+        t1.rows[0].cells[2].text = "Value"
+        t1.rows[0].cells[3].text = "Unit"
+        for no_str, fld, val, unit in [
+            ("1", "Name", "Nithya Sundaram", ""),
+            ("2", "Age", "54", "years"),
+            ("3", "Sex", "Female", ""),
+            ("4", "BMI", "25.2", "kg/m²"),
+            ("5", "Geographic Region", "East", ""),
+            ("11", "24-hour Urine Copper", "25.0", "µg/24h"),
+        ]:
+            c = t1.add_row().cells
+            c[0].text, c[1].text, c[2].text, c[3].text = no_str, fld, val, unit
+        dbuf = io.BytesIO()
+        doc.save(dbuf)
+
+        res_docx = self.client.post(
+            "/api/upload_lab_file",
+            data={"file": (io.BytesIO(dbuf.getvalue()), "NEUROMED013.docx")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res_docx.status_code, 200)
+        djson = res_docx.get_json()
+        self.assertEqual(djson["patient_id"], "NEUROMED013")
+        self.assertEqual(djson["patient_name"], "Nithya Sundaram")
+        self.assertEqual(djson["imported_fields"]["Copper in Urine"], 25.0)
+        self.assertEqual(djson["imported_fields"]["Region"], "East")
+
+        # 2. Multi-page tabular PDF matching NEUROMED014 structure
+        pbuf = io.BytesIO()
+        with PdfPages(pbuf) as pdf:
+            fig1, ax1 = plt.subplots(figsize=(8.5, 11))
+            ax1.axis("off")
+            page1_text = (
+                "Saranya: Wilson's Disease Diagnosis Record\n"
+                "Patient ID: NEUROMED014 | SYNTHETIC DUMMY DATA\n"
+                "No. Field Value Unit\n"
+                "1 Name Saranya Kumar\n"
+                "2 Age 24 years\n"
+                "3 Sex Male\n"
+                "4 BMI 19.7 kg/m2\n"
+                "5 Geographic Region East\n"
+                "6 Socioeconomic Status Low\n"
+                "7 Alcohol Use True\n"
+                "8 Ceruloplasmin 35.9 mg/dL\n"
+                "9 Serum Copper 125.2 ug/dL\n"
+                "10 Free Copper 7.1 ug/dL\n"
+                "11 24-hour Urine Copper 37.2 ug/24h\n"
+                "12 ALT 11 U/L\n"
+                "13 AST 13 U/L\n"
+                "14 Bilirubin 0.5 mg/dL\n"
+                "15 Albumin 4.1 g/dL\n"
+                "16 ALP 62 U/L\n"
+                "17 INR 1.04\n"
+                "18 GGT 45 U/L\n"
+                "19 KF Rings Absent\n"
+                "20 Neurological Score 0\n"
+                "21 Psychiatric Symptoms Absent"
+            )
+            ax1.text(0.05, 0.95, page1_text, verticalalignment="top", fontsize=9, family="monospace")
+            pdf.savefig(fig1)
+            plt.close(fig1)
+
+            fig2, ax2 = plt.subplots(figsize=(8.5, 11))
+            ax2.axis("off")
+            page2_text = (
+                "22 Cognitive Score 97 /100\n"
+                "23 Family History Negative\n"
+                "24 ATP7B Mutation Absent"
+            )
+            ax2.text(0.05, 0.95, page2_text, verticalalignment="top", fontsize=9, family="monospace")
+            pdf.savefig(fig2)
+            plt.close(fig2)
+
+        res_pdf = self.client.post(
+            "/api/upload_lab_file",
+            data={"file": (io.BytesIO(pbuf.getvalue()), "NEUROMED014.pdf")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(res_pdf.status_code, 200)
+        pjson = res_pdf.get_json()
+        self.assertEqual(pjson["patient_id"], "NEUROMED014")
+        self.assertEqual(pjson["patient_name"], "Saranya Kumar")
+        self.assertEqual(pjson["imported_count"], len(CANONICAL_FEATURES))
+        self.assertEqual(pjson["imported_fields"]["Copper in Urine"], 37.2)
+        self.assertEqual(pjson["imported_fields"]["Cognitive Function Score"], 97.0)
+
+    def test_csv_semicolon_utf16_and_json_name_value_variants(self):
+        """Handles semicolon delimiters, leading blanks/comments, UTF-16 BOM, and unit-suffixed keys."""
+        semi_csv = "\n# Synthetic Export\npatient_id;field;value\nNEUROMED015;Name;Arjun Rao\nNEUROMED015;Age (years);31\nNEUROMED015;Ceruloplasmin (mg/dL);14.2\nNEUROMED015;24-hour Urine Copper (µg/24h);118.5\n"
+        res_csv = parse_lab_file_content(semi_csv.encode("utf-16"), "semicolon_utf16.csv")
+        self.assertTrue(res_csv["success"])
+        self.assertEqual(res_csv["patient_id"], "NEUROMED015")
+        self.assertEqual(res_csv["patient_name"], "Arjun Rao")
+        self.assertEqual(res_csv["imported_fields"]["Age"], 31.0)
+        self.assertEqual(res_csv["imported_fields"]["Ceruloplasmin Level"], 14.2)
+        self.assertEqual(res_csv["imported_fields"]["Copper in Urine"], 118.5)
+
+        list_json = json.dumps([
+            {"patient_id": "NEUROMED016", "name": "Patient Name", "value": "Meera Iyer"},
+            {"name": "Ceruloplasmin (mg/dL)", "value": 19.5},
+            {"name": "ALT (U/L)", "value": 64},
+        ]).encode("utf-16")
+        res_json = parse_lab_file_content(list_json, "list_utf16.json")
+        self.assertTrue(res_json["success"])
+        self.assertEqual(res_json["patient_id"], "NEUROMED016")
+        self.assertEqual(res_json["patient_name"], "Meera Iyer")
+        self.assertEqual(res_json["imported_fields"]["Ceruloplasmin Level"], 19.5)
+        self.assertEqual(res_json["imported_fields"]["ALT"], 64.0)
+
 
 if __name__ == "__main__":
     unittest.main()

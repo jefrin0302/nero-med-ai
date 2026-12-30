@@ -19,10 +19,14 @@ import csv
 import io
 import logging
 from typing import Dict, Any, List, Optional, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import contextmanager
 
 from werkzeug.security import generate_password_hash, check_password_hash
+
+from clinical_schema import load_clinical_thresholds
+from security.audit_ledger import GENESIS_HASH, compute_audit_entry_hash, verify_audit_chain
+from security.phi_redactor import redact_phi_text
 
 logger = logging.getLogger("wilson_database")
 
@@ -56,6 +60,132 @@ FEATURE_TO_COL_MAP = {
 }
 
 COL_TO_FEATURE_MAP = {v: k for k, v in FEATURE_TO_COL_MAP.items()}
+
+def _build_biomarker_specs_from_config() -> List[Tuple[str, str, str, str, bool]]:
+    """Builds canonical BIOMARKER_SPECS from externalized config/clinical_thresholds.yaml."""
+    ranges = load_clinical_thresholds()["reference_ranges"]
+    return [
+        (
+            "Ceruloplasmin Level",
+            "ceruloplasmin_level",
+            "mg/dL",
+            f"{ranges['ceruloplasmin']['normal_min']} – {ranges['ceruloplasmin']['normal_max']}",
+            False,
+        ),
+        (
+            "Copper in Urine (24h)",
+            "copper_urine",
+            "µg/24h",
+            f"< {ranges['urinary_copper_24h']['normal_lt']}",
+            True,
+        ),
+        (
+            "Free Copper in Serum",
+            "free_copper_blood_serum",
+            "µg/dL",
+            f"{ranges['free_serum_copper']['normal_min']} – {ranges['free_serum_copper']['normal_max']}",
+            True,
+        ),
+        (
+            "Copper in Blood Serum",
+            "copper_blood_serum",
+            "µg/dL",
+            f"{ranges['total_serum_copper']['normal_min']} – {ranges['total_serum_copper']['normal_max']}",
+            True,
+        ),
+        (
+            "ALT (SGPT)",
+            "alt",
+            "U/L",
+            f"{ranges['alt']['normal_min']} – {ranges['alt']['normal_max']}",
+            True,
+        ),
+        (
+            "AST (SGOT)",
+            "ast",
+            "U/L",
+            f"{ranges['ast']['normal_min']} – {ranges['ast']['normal_max']}",
+            True,
+        ),
+        (
+            "Total Bilirubin",
+            "total_bilirubin",
+            "mg/dL",
+            f"{ranges['total_bilirubin']['normal_min']} – {ranges['total_bilirubin']['normal_max']}",
+            True,
+        ),
+        (
+            "Serum Albumin",
+            "albumin",
+            "g/dL",
+            f"{ranges['albumin']['normal_min']} – {ranges['albumin']['normal_max']}",
+            False,
+        ),
+        (
+            "Alkaline Phosphatase (ALP)",
+            "alkaline_phosphatase_alp",
+            "U/L",
+            f"{ranges['alkaline_phosphatase_alp']['normal_min']} – {ranges['alkaline_phosphatase_alp']['normal_max']}",
+            True,
+        ),
+        (
+            "Prothrombin Time (INR)",
+            "prothrombin_time_inr",
+            "Ratio",
+            f"{ranges['prothrombin_time_inr']['normal_min']} – {ranges['prothrombin_time_inr']['normal_max']}",
+            True,
+        ),
+        (
+            "GGT",
+            "gamma_glutamyl_transferase_ggt",
+            "U/L",
+            f"{ranges['gamma_glutamyl_transferase_ggt']['normal_min']} – {ranges['gamma_glutamyl_transferase_ggt']['normal_max']}",
+            True,
+        ),
+        (
+            "Neurological Score",
+            "neurological_symptoms_score",
+            f"Score ({int(ranges['neurological_symptoms_score']['scale_min'])}-{int(ranges['neurological_symptoms_score']['scale_max'])})",
+            "0 (Normal)",
+            True,
+        ),
+        (
+            "Cognitive Score",
+            "cognitive_function_score",
+            f"Score ({int(ranges['cognitive_function_score']['scale_min'])}-{int(ranges['cognitive_function_score']['scale_max'])})",
+            f"{int(ranges['cognitive_function_score']['scale_min'])} – {int(ranges['cognitive_function_score']['scale_max'])}",
+            False,
+        ),
+    ]
+
+
+# Canonical biomarker specifications for clinical reporting, longitudinal tracking, and delta calculations
+BIOMARKER_SPECS = _build_biomarker_specs_from_config()
+
+
+def build_parameters_dict(inputs: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Generates structured key-value parameter metadata dictionary for report persistence."""
+    params = {}
+    if not isinstance(inputs, dict):
+        return params
+    for label, col, unit, ref_range, lower_is_better in BIOMARKER_SPECS:
+        canonical_name = COL_TO_FEATURE_MAP.get(col, label)
+        val = inputs.get(col) if col in inputs else inputs.get(canonical_name)
+        if val is None:
+            val = inputs.get(label)
+        try:
+            num_val = float(val) if val is not None and str(val).strip() != "" else None
+        except (ValueError, TypeError):
+            num_val = None
+        params[col] = {
+            "label": label,
+            "column": col,
+            "value": num_val if num_val is not None else val,
+            "unit": unit,
+            "reference_range": ref_range,
+            "lower_is_better": lower_is_better
+        }
+    return params
 
 
 def get_db_connection(db_path: Optional[str] = None) -> sqlite3.Connection:
@@ -104,10 +234,25 @@ def init_db(db_path: Optional[str] = None) -> None:
                 ses TEXT,
                 bmi REAL,
                 alcohol_use TEXT,
+                patient_name_enc TEXT,
+                mrn_enc TEXT,
+                mrn_blind_idx TEXT,
+                dob_enc TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """)
+        cursor.execute("PRAGMA table_info(patients);")
+        pat_cols = {row[1] for row in cursor.fetchall()}
+        for col_def in (
+            ("patient_name_enc", "TEXT"),
+            ("mrn_enc", "TEXT"),
+            ("mrn_blind_idx", "TEXT"),
+            ("dob_enc", "TEXT"),
+        ):
+            if pat_cols and col_def[0] not in pat_cols:
+                cursor.execute(f"ALTER TABLE patients ADD COLUMN {col_def[0]} {col_def[1]};")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_patients_mrn_blind_idx ON patients(mrn_blind_idx);")
 
         # 2. Assessments Table
         cursor.execute("""
@@ -151,6 +296,9 @@ def init_db(db_path: Optional[str] = None) -> None:
                 leipzig_score INTEGER,
                 shap_waterfall_path TEXT,
                 model_version TEXT DEFAULT 'v2.0.0-calibrated',
+                test_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                test_type TEXT DEFAULT 'Clinical Diagnostic Assessment',
+                parameters_json TEXT,
                 
                 -- Structured Inputs Snapshot (JSON)
                 inputs_json TEXT,
@@ -166,6 +314,14 @@ def init_db(db_path: Optional[str] = None) -> None:
             cursor.execute("ALTER TABLE assessments ADD COLUMN model_version TEXT DEFAULT 'v1.0.0';")
         if existing_cols and "rf_prob" not in existing_cols:
             cursor.execute("ALTER TABLE assessments ADD COLUMN rf_prob REAL;")
+        if existing_cols and "xgb_prob" not in existing_cols:
+            cursor.execute("ALTER TABLE assessments ADD COLUMN xgb_prob REAL;")
+        if existing_cols and "test_date" not in existing_cols:
+            cursor.execute("ALTER TABLE assessments ADD COLUMN test_date TIMESTAMP;")
+        if existing_cols and "test_type" not in existing_cols:
+            cursor.execute("ALTER TABLE assessments ADD COLUMN test_type TEXT DEFAULT 'Clinical Diagnostic Assessment';")
+        if existing_cols and "parameters_json" not in existing_cols:
+            cursor.execute("ALTER TABLE assessments ADD COLUMN parameters_json TEXT;")
 
         # Indexes for fast querying
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_assessments_patient_id ON assessments(patient_id);")
@@ -178,7 +334,7 @@ def init_db(db_path: Optional[str] = None) -> None:
                 username TEXT UNIQUE NOT NULL COLLATE NOCASE,
                 password_hash TEXT NOT NULL,
                 full_name TEXT NOT NULL,
-                role TEXT NOT NULL CHECK(role IN ('admin', 'clinician', 'lab_staff')),
+                role TEXT NOT NULL CHECK(role IN ('admin', 'clinician', 'lab_staff', 'technician')),
                 is_active INTEGER NOT NULL DEFAULT 1,
                 must_change_password INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -187,7 +343,29 @@ def init_db(db_path: Optional[str] = None) -> None:
         """)
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);")
 
-        # 4. Security Audit Log Table
+        # Schema migration check: ensure users table supports 'technician' role
+        cursor.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='users';")
+        user_sql_row = cursor.fetchone()
+        if user_sql_row and user_sql_row[0] and "'technician'" not in user_sql_row[0]:
+            cursor.execute("""
+                CREATE TABLE users_migrated (
+                    user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+                    password_hash TEXT NOT NULL,
+                    full_name TEXT NOT NULL,
+                    role TEXT NOT NULL CHECK(role IN ('admin', 'clinician', 'lab_staff', 'technician')),
+                    is_active INTEGER NOT NULL DEFAULT 1,
+                    must_change_password INTEGER NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                );
+            """)
+            cursor.execute("INSERT INTO users_migrated SELECT * FROM users;")
+            cursor.execute("DROP TABLE users;")
+            cursor.execute("ALTER TABLE users_migrated RENAME TO users;")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);")
+
+        # 4. Security Audit Log Table (Tamper-Evident SHA-256 Hash Chain)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS audit_logs (
                 log_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -199,9 +377,17 @@ def init_db(db_path: Optional[str] = None) -> None:
                 status TEXT NOT NULL,
                 details TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                prev_hash TEXT,
+                entry_hash TEXT,
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL
             );
         """)
+        cursor.execute("PRAGMA table_info(audit_logs);")
+        audit_cols = {row[1] for row in cursor.fetchall()}
+        if audit_cols and "prev_hash" not in audit_cols:
+            cursor.execute("ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT;")
+        if audit_cols and "entry_hash" not in audit_cols:
+            cursor.execute("ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT;")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_logs(created_at);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_audit_user_id ON audit_logs(user_id);")
 
@@ -277,13 +463,24 @@ def init_db(db_path: Optional[str] = None) -> None:
                 retrieved_passages_count INTEGER DEFAULT 0,
                 sources_cited_json TEXT,
                 latency_ms REAL,
+                validation_status TEXT,
+                validation_details_json TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (user_id) REFERENCES users(user_id) ON DELETE SET NULL,
                 FOREIGN KEY (session_id) REFERENCES chat_sessions(session_id) ON DELETE SET NULL
             );
         """)
+        # Idempotent schema migration for pre-existing rag_query_logs tables
+        cursor.execute("PRAGMA table_info(rag_query_logs);")
+        existing_rag_log_cols = [row[1] for row in cursor.fetchall()]
+        if existing_rag_log_cols and "validation_status" not in existing_rag_log_cols:
+            cursor.execute("ALTER TABLE rag_query_logs ADD COLUMN validation_status TEXT;")
+        if existing_rag_log_cols and "validation_details_json" not in existing_rag_log_cols:
+            cursor.execute("ALTER TABLE rag_query_logs ADD COLUMN validation_details_json TEXT;")
+
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_created_at ON rag_query_logs(created_at);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_engine ON rag_query_logs(synthesis_engine);")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_rag_query_logs_validation_status ON rag_query_logs(validation_status);")
 
         # 9. Certified Patient Laboratory Reports Table (Lab Staff Workstation)
         cursor.execute("""
@@ -325,11 +522,115 @@ def init_db(db_path: Optional[str] = None) -> None:
                 bmi REAL,
                 
                 specimen_notes TEXT,
+                test_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                test_type TEXT DEFAULT 'Pathology Laboratory Report',
+                parameters_json TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (patient_id) REFERENCES patients(patient_id) ON DELETE CASCADE,
                 FOREIGN KEY (technician_id) REFERENCES users(user_id) ON DELETE SET NULL
             );
         """)
+
+        # Schema migration check for lab_reports
+        cursor.execute("PRAGMA table_info(lab_reports);")
+        existing_lab_cols = [row[1] for row in cursor.fetchall()]
+        if existing_lab_cols and "test_date" not in existing_lab_cols:
+            cursor.execute("ALTER TABLE lab_reports ADD COLUMN test_date TIMESTAMP;")
+        if existing_lab_cols and "test_type" not in existing_lab_cols:
+            cursor.execute("ALTER TABLE lab_reports ADD COLUMN test_type TEXT DEFAULT 'Pathology Laboratory Report';")
+        if existing_lab_cols and "parameters_json" not in existing_lab_cols:
+            cursor.execute("ALTER TABLE lab_reports ADD COLUMN parameters_json TEXT;")
+
+        # Backfill legacy assessments records missing test_date, test_type, or parameters_json
+        cursor.execute("""
+            SELECT assessment_id, created_at, inputs_json, 
+                   ceruloplasmin_level, copper_blood_serum, free_copper_blood_serum, copper_urine,
+                   alt, ast, total_bilirubin, albumin, alkaline_phosphatase_alp,
+                   prothrombin_time_inr, gamma_glutamyl_transferase_ggt, kayser_fleischer_rings,
+                   neurological_symptoms_score, psychiatric_symptoms, cognitive_function_score,
+                   family_history, atb7b_gene_mutation, parameters_json, test_date, test_type
+            FROM assessments 
+            WHERE parameters_json IS NULL OR test_date IS NULL OR test_type IS NULL;
+        """)
+        legacy_assessments = cursor.fetchall()
+        for row in legacy_assessments:
+            aid = row["assessment_id"] if isinstance(row, sqlite3.Row) else row[0]
+            raw_inputs = row["inputs_json"] if isinstance(row, sqlite3.Row) else row[2]
+            p_json_cur = row["parameters_json"] if isinstance(row, sqlite3.Row) else row[20]
+
+            inputs_dict = {}
+            if raw_inputs:
+                try:
+                    inputs_dict = json.loads(raw_inputs) if isinstance(raw_inputs, str) else dict(raw_inputs)
+                except Exception:
+                    inputs_dict = {}
+            if not inputs_dict:
+                col_keys = [
+                    "ceruloplasmin_level", "copper_blood_serum", "free_copper_blood_serum", "copper_urine",
+                    "alt", "ast", "total_bilirubin", "albumin", "alkaline_phosphatase_alp",
+                    "prothrombin_time_inr", "gamma_glutamyl_transferase_ggt", "kayser_fleischer_rings",
+                    "neurological_symptoms_score", "psychiatric_symptoms", "cognitive_function_score",
+                    "family_history", "atb7b_gene_mutation"
+                ]
+                for k in col_keys:
+                    val = row[k] if isinstance(row, sqlite3.Row) else None
+                    if val is not None:
+                        inputs_dict[k] = val
+
+            new_p_json = p_json_cur
+            if not new_p_json:
+                p_dict = build_parameters_dict(inputs_dict)
+                new_p_json = json.dumps(p_dict, default=str)
+
+            cursor.execute("""
+                UPDATE assessments 
+                SET test_date = COALESCE(test_date, created_at, CURRENT_TIMESTAMP),
+                    test_type = COALESCE(test_type, 'Clinical Diagnostic Assessment'),
+                    parameters_json = ?
+                WHERE assessment_id = ?;
+            """, (new_p_json, aid))
+
+        # Backfill legacy lab_reports records missing test_date, test_type, or parameters_json
+        cursor.execute("""
+            SELECT report_id, created_at, reporting_date, collection_date,
+                   ceruloplasmin_level, copper_blood_serum, free_copper_blood_serum, copper_urine,
+                   alt, ast, total_bilirubin, albumin, alkaline_phosphatase_alp,
+                   prothrombin_time_inr, gamma_glutamyl_transferase_ggt, kayser_fleischer_rings,
+                   neurological_symptoms_score, psychiatric_symptoms, cognitive_function_score,
+                   family_history, atb7b_gene_mutation, parameters_json, test_date, test_type
+            FROM lab_reports 
+            WHERE parameters_json IS NULL OR test_date IS NULL OR test_type IS NULL;
+        """)
+        legacy_labs = cursor.fetchall()
+        for row in legacy_labs:
+            rid = row["report_id"] if isinstance(row, sqlite3.Row) else row[0]
+            p_json_cur = row["parameters_json"] if isinstance(row, sqlite3.Row) else row[21]
+            col_keys = [
+                "ceruloplasmin_level", "copper_blood_serum", "free_copper_blood_serum", "copper_urine",
+                "alt", "ast", "total_bilirubin", "albumin", "alkaline_phosphatase_alp",
+                "prothrombin_time_inr", "gamma_glutamyl_transferase_ggt", "kayser_fleischer_rings",
+                "neurological_symptoms_score", "psychiatric_symptoms", "cognitive_function_score",
+                "family_history", "atb7b_gene_mutation"
+            ]
+            inputs_dict = {}
+            for k in col_keys:
+                val = row[k] if isinstance(row, sqlite3.Row) else None
+                if val is not None:
+                    inputs_dict[k] = val
+
+            new_p_json = p_json_cur
+            if not new_p_json:
+                p_dict = build_parameters_dict(inputs_dict)
+                new_p_json = json.dumps(p_dict, default=str)
+
+            cursor.execute("""
+                UPDATE lab_reports 
+                SET test_date = COALESCE(test_date, reporting_date, collection_date, created_at, CURRENT_TIMESTAMP),
+                    test_type = COALESCE(test_type, 'Pathology Laboratory Report'),
+                    parameters_json = ?
+                WHERE report_id = ?;
+            """, (new_p_json, rid))
+
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_reports_patient ON lab_reports(patient_id);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_reports_number ON lab_reports(report_number);")
         cursor.execute("CREATE INDEX IF NOT EXISTS idx_lab_reports_created ON lab_reports(created_at);")
@@ -656,13 +957,14 @@ def save_assessment(
 
         mb = prediction_results.get("model_breakdown") or {}
         bilstm_prob = mb.get("bilstm")
+        xgb_prob = mb.get("xgb")
         svm_prob = mb.get("svm")
         rf_prob = mb.get("rf")
         logreg_prob = mb.get("logreg")
 
         # Create structured JSON snapshot of inputs for exact auditability
         inputs_json = json.dumps(clinical_inputs, default=str)
-        model_ver = prediction_results.get("model_version") or "v3.0.0-calibrated"
+        model_ver = prediction_results.get("model_version") or "v4.0.0-robust-stacking"
 
         cols.extend([
             "prediction_text", "prediction_label", "probability",
@@ -678,13 +980,32 @@ def save_assessment(
             model_ver
         ])
 
-        # Check if rf_prob column exists in schema
+        # Check if optional and migrated columns exist in schema
         cursor.execute("PRAGMA table_info(assessments);")
         existing_cols = [row[1] for row in cursor.fetchall()]
         if "rf_prob" in existing_cols:
             cols.append("rf_prob")
             placeholders.append("?")
             values.append(rf_prob)
+        if "xgb_prob" in existing_cols:
+            cols.append("xgb_prob")
+            placeholders.append("?")
+            values.append(xgb_prob)
+        if "test_date" in existing_cols:
+            test_date = prediction_results.get("test_date") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            cols.append("test_date")
+            placeholders.append("?")
+            values.append(test_date)
+        if "test_type" in existing_cols:
+            test_type = prediction_results.get("test_type") or "Clinical Diagnostic Assessment"
+            cols.append("test_type")
+            placeholders.append("?")
+            values.append(test_type)
+        if "parameters_json" in existing_cols:
+            params_dict = build_parameters_dict(clinical_inputs)
+            cols.append("parameters_json")
+            placeholders.append("?")
+            values.append(json.dumps(params_dict, default=str))
 
         sql = f"INSERT INTO assessments ({', '.join(cols)}) VALUES ({', '.join(placeholders)});"
         cursor.execute(sql, values)
@@ -820,8 +1141,8 @@ def create_user(
     if not clean_name:
         raise ValueError("Full Name is required.")
     clean_role = (role or "").strip().lower()
-    if clean_role not in ('admin', 'clinician', 'lab_staff'):
-        raise ValueError("Role must be 'admin', 'clinician', or 'lab_staff'.")
+    if clean_role not in ('admin', 'clinician', 'lab_staff', 'technician'):
+        raise ValueError("Role must be 'admin', 'clinician', 'lab_staff', or 'technician'.")
 
     pw_hash = generate_password_hash(password, method="scrypt")
     target_path = db_path or DEFAULT_DB_PATH
@@ -997,11 +1318,13 @@ def ensure_default_accounts(db_path: Optional[str] = None) -> None:
     - clinician: Clinician123! (role: clinician)
     - admin: ChiefDoctor123! (role: admin)
     - lab_staff: Labstaff123! (role: lab_staff)
+    - technician: Technician123! (role: technician)
     """
     defaults = [
         ("clinician", "Clinician123!", "Dr. Clinician", "clinician"),
         ("admin", "ChiefDoctor123!", "Chief Doctor Admin", "admin"),
         ("lab_staff", "Labstaff123!", "Laboratory Staff", "lab_staff"),
+        ("technician", "Technician123!", "Alex Rivera (RAG Systems Technician)", "technician"),
     ]
     target_path = db_path or DEFAULT_DB_PATH
     for uname, pwd, name, role in defaults:
@@ -1041,23 +1364,52 @@ def log_audit_event(
     **kwargs
 ) -> int:
     """
-    Records an immutable audit event in SQLite.
+    Records an immutable, tamper-evident SHA-256 hash-chained audit event in SQLite.
+    Scrubs accidental PHI patterns from details via `redact_phi_text`.
     Never pass plaintext passwords or raw clinical biomarkers to details.
     """
     actual_action = action or kwargs.get("event_type") or "UNKNOWN_ACTION"
+    safe_details = redact_phi_text(details) if isinstance(details, str) else details
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     target_path = db_path or DEFAULT_DB_PATH
     try:
         with open_db(target_path) as conn:
+            conn.execute("BEGIN IMMEDIATE;")
             cursor = conn.cursor()
+            cursor.execute("SELECT entry_hash FROM audit_logs ORDER BY log_id DESC LIMIT 1;")
+            prev_row = cursor.fetchone()
+            prev_hash = prev_row["entry_hash"] if (prev_row and prev_row["entry_hash"]) else GENESIS_HASH
+            entry_hash = compute_audit_entry_hash(
+                prev_hash=prev_hash,
+                user_id=user_id,
+                username=username,
+                action=actual_action,
+                resource_id=resource_id,
+                ip_address=ip_address,
+                status=status,
+                details=safe_details,
+                created_at=created_at,
+            )
             cursor.execute("""
-                INSERT INTO audit_logs (user_id, username, action, resource_id, ip_address, status, details)
-                VALUES (?, ?, ?, ?, ?, ?, ?);
-            """, (user_id, username, actual_action, resource_id, ip_address, status, details))
+                INSERT INTO audit_logs (
+                    user_id, username, action, resource_id, ip_address,
+                    status, details, created_at, prev_hash, entry_hash
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """, (
+                user_id, username, actual_action, resource_id, ip_address,
+                status, safe_details, created_at, prev_hash, entry_hash
+            ))
             conn.commit()
             return cursor.lastrowid
     except Exception as e:
         logger.warning("Failed to record audit log: %s", e)
         return -1
+
+
+def verify_audit_log_integrity(db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Verifies SHA-256 hash-chain integrity across all rows in `audit_logs`."""
+    return verify_audit_chain(db_path or DEFAULT_DB_PATH)
 
 
 def get_recent_audit_logs(limit: int = 100, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1158,25 +1510,28 @@ def update_rag_document_status(
     reviewed_by_name: Optional[str] = None,
     review_notes: Optional[str] = None,
     passages_count: Optional[int] = None,
+    file_path: Optional[str] = None,
     db_path: Optional[str] = None
 ) -> bool:
     """Updates review_status ('approved' or 'rejected') with Chief Doctor review metadata."""
     with open_db(db_path) as conn:
         cursor = conn.cursor()
+        updates = [
+            "review_status = ?",
+            "reviewed_by_id = ?",
+            "reviewed_by_name = ?",
+            "review_notes = ?",
+            "reviewed_at = CURRENT_TIMESTAMP",
+        ]
+        params: List[Any] = [status, reviewed_by_id, reviewed_by_name, review_notes]
         if passages_count is not None:
-            cursor.execute("""
-                UPDATE rag_documents
-                SET review_status = ?, reviewed_by_id = ?, reviewed_by_name = ?,
-                    review_notes = ?, passages_count = ?, reviewed_at = CURRENT_TIMESTAMP
-                WHERE doc_id = ?;
-            """, (status, reviewed_by_id, reviewed_by_name, review_notes, passages_count, doc_id))
-        else:
-            cursor.execute("""
-                UPDATE rag_documents
-                SET review_status = ?, reviewed_by_id = ?, reviewed_by_name = ?,
-                    review_notes = ?, reviewed_at = CURRENT_TIMESTAMP
-                WHERE doc_id = ?;
-            """, (status, reviewed_by_id, reviewed_by_name, review_notes, doc_id))
+            updates.append("passages_count = ?")
+            params.append(passages_count)
+        if file_path is not None:
+            updates.append("file_path = ?")
+            params.append(file_path)
+        params.append(doc_id)
+        cursor.execute(f"UPDATE rag_documents SET {', '.join(updates)} WHERE doc_id = ?;", params)
         conn.commit()
         return cursor.rowcount > 0
 
@@ -1304,6 +1659,21 @@ def delete_chat_session(
 # RAG QUERY TELEMETRY & OBSERVABILITY
 # ==============================================================================
 
+def _serialize_validation_details(details: Any) -> Optional[str]:
+    """Serializes GroundingReport or dict validation details into compact JSON safely."""
+    if details is None:
+        return None
+    if isinstance(details, str):
+        stripped = details.strip()
+        return stripped if stripped else None
+    if hasattr(details, "to_dict") and callable(details.to_dict):
+        details = details.to_dict()
+    try:
+        return json.dumps(details, separators=(",", ":"), ensure_ascii=False, default=str)
+    except Exception:
+        return json.dumps({"raw": str(details)}, separators=(",", ":"), ensure_ascii=False)
+
+
 def log_rag_query(
     query_text: str,
     response_text: str,
@@ -1316,28 +1686,40 @@ def log_rag_query(
     user_id: Optional[int] = None,
     username: Optional[str] = None,
     session_id: Optional[str] = None,
+    validation_status: Optional[str] = None,
+    validation_details_json: Optional[Any] = None,
     db_path: Optional[str] = None
 ) -> int:
-    """Records real-time RAG query telemetry for the observability dashboard."""
+    """Records real-time RAG query telemetry and grounding validation details."""
+    resolved_status = validation_status
+    if not resolved_status and isinstance(validation_details_json, dict):
+        resolved_status = validation_details_json.get("validation_status")
+    elif not resolved_status and hasattr(validation_details_json, "validation_status"):
+        resolved_status = getattr(validation_details_json, "validation_status", None)
+
+    serialized_details = _serialize_validation_details(validation_details_json)
+
     with open_db(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
             INSERT INTO rag_query_logs (
                 user_id, username, session_id, query_text, response_text,
                 synthesis_engine, citation_valid, fallback_reason,
-                retrieved_passages_count, sources_cited_json, latency_ms
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                retrieved_passages_count, sources_cited_json, latency_ms,
+                validation_status, validation_details_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """, (
             user_id, username, session_id, query_text, response_text,
             synthesis_engine, citation_valid, fallback_reason,
-            retrieved_passages_count, sources_cited_json, latency_ms
+            retrieved_passages_count, sources_cited_json, latency_ms,
+            resolved_status, serialized_details
         ))
         conn.commit()
         return cursor.lastrowid
 
 
 def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
-    """Calculates aggregate quality and performance metrics for the RAG monitor dashboard."""
+    """Calculates aggregate quality, performance, and grounding validation metrics for the RAG monitor dashboard."""
     with open_db(db_path) as conn:
         cursor = conn.cursor()
         cursor.execute("""
@@ -1382,6 +1764,61 @@ def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
             except Exception:
                 pass
 
+        # Grounding validation telemetry aggregation (handles legacy NULL rows safely)
+        validation_status_counts: Dict[str, int] = {
+            "VERIFIED_GROUNDED": 0,
+            "PARTIAL_GROUNDED": 0,
+            "UNGROUNDED": 0,
+            "CONTRADICTED": 0,
+            "ABSTAINED": 0,
+        }
+        validated_count = 0
+        claim_ratios: List[float] = []
+
+        cursor.execute("PRAGMA table_info(rag_query_logs);")
+        cols = {r[1] for r in cursor.fetchall()}
+        if "validation_status" in cols and "validation_details_json" in cols:
+            cursor.execute("""
+                SELECT validation_status, validation_details_json
+                FROM rag_query_logs
+                WHERE validation_status IS NOT NULL OR validation_details_json IS NOT NULL;
+            """)
+            for v_row in cursor.fetchall():
+                v_status = v_row["validation_status"] if isinstance(v_row, sqlite3.Row) else v_row[0]
+                v_details_raw = v_row["validation_details_json"] if isinstance(v_row, sqlite3.Row) else v_row[1]
+
+                parsed_details = None
+                if v_details_raw:
+                    try:
+                        parsed = json.loads(v_details_raw) if isinstance(v_details_raw, str) else v_details_raw
+                        if isinstance(parsed, dict):
+                            parsed_details = parsed
+                    except Exception:
+                        parsed_details = None
+
+                if not v_status and parsed_details:
+                    v_status = parsed_details.get("validation_status")
+
+                if v_status:
+                    v_status_str = str(v_status).strip()
+                    if v_status_str:
+                        validated_count += 1
+                        validation_status_counts[v_status_str] = validation_status_counts.get(v_status_str, 0) + 1
+
+                if parsed_details is not None:
+                    ratio = parsed_details.get("grounded_claim_ratio")
+                    if ratio is None:
+                        ratio = parsed_details.get("claim_support_ratio")
+                    if ratio is not None:
+                        try:
+                            claim_ratios.append(float(ratio))
+                        except (TypeError, ValueError):
+                            pass
+
+        verified_count = validation_status_counts.get("VERIFIED_GROUNDED", 0)
+        verified_grounded_rate = round((verified_count / validated_count) * 100, 1) if validated_count > 0 else 0.0
+        avg_grounded_claim_ratio = round(sum(claim_ratios) / len(claim_ratios), 4) if claim_ratios else 0.0
+
         return {
             "total_queries": total,
             "valid_citations": valid,
@@ -1390,7 +1827,14 @@ def get_rag_metrics_summary(db_path: Optional[str] = None) -> Dict[str, Any]:
             "fallback_rate_pct": fallback_rate,
             "gemini_count": gemini,
             "avg_latency_ms": avg_latency,
-            "guideline_counts": guideline_counts
+            "guideline_counts": guideline_counts,
+            "validated_queries_count": validated_count,
+            "validation_status_counts": validation_status_counts,
+            "verified_grounded_rate": verified_grounded_rate,
+            "grounded_response_rate": verified_grounded_rate,
+            "contraindication_block_count": validation_status_counts.get("CONTRADICTED", 0),
+            "abstention_count": validation_status_counts.get("ABSTAINED", 0),
+            "avg_grounded_claim_ratio": avg_grounded_claim_ratio,
         }
 
 
@@ -1483,6 +1927,11 @@ def create_lab_report(
         report_num = _generate_next_lab_report_number(cursor)
 
         # 3. Insert lab report
+        lab_test_date = data.get("test_date") or data.get("reporting_date") or data.get("collection_date") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        lab_test_type = data.get("test_type") or "Pathology Laboratory Report"
+        lab_params_dict = build_parameters_dict(data)
+        lab_params_json = json.dumps(lab_params_dict, default=str)
+
         cursor.execute("""
             INSERT INTO lab_reports (
                 report_number, patient_id, patient_name, technician_id, technician_name,
@@ -1492,7 +1941,8 @@ def create_lab_report(
                 prothrombin_time_inr, gamma_glutamyl_transferase_ggt, kayser_fleischer_rings,
                 neurological_symptoms_score, psychiatric_symptoms, cognitive_function_score,
                 family_history, atb7b_gene_mutation, region, socioeconomic_status,
-                alcohol_use, bmi, specimen_notes
+                alcohol_use, bmi, specimen_notes,
+                test_date, test_type, parameters_json
             ) VALUES (
                 ?, ?, ?, ?, ?,
                 ?, ?,
@@ -1501,6 +1951,7 @@ def create_lab_report(
                 ?, ?, ?,
                 ?, ?, ?,
                 ?, ?, ?, ?,
+                ?, ?, ?,
                 ?, ?, ?
             );
         """, (
@@ -1534,7 +1985,10 @@ def create_lab_report(
             data.get("socioeconomic_status") or data.get("ses"),
             str(data.get("alcohol_use")) if data.get("alcohol_use") is not None else None,
             data.get("bmi"),
-            data.get("specimen_notes")
+            data.get("specimen_notes"),
+            lab_test_date,
+            lab_test_type,
+            lab_params_json
         ))
 
         report_id = cursor.lastrowid
@@ -1804,6 +2258,252 @@ def get_patient_comparison_data(
         "overall_trend": overall_trend,
         "overall_badge": overall_badge,
         "clinical_synthesis": clinical_synthesis
+    }
+
+
+def _parse_record_datetime(val: Any) -> Optional[datetime]:
+    """Helper to safely parse timestamps from SQLite records across multiple formats."""
+    if not val:
+        return None
+    val_str = str(val).strip()
+    for fmt in (
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S.%f",
+        "%Y-%m-%d",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S.%f",
+        "%B %d, %Y — %H:%M",
+        "%B %d, %Y - %H:%M",
+        "%B %d, %Y"
+    ):
+        try:
+            return datetime.strptime(val_str, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def get_patient_longitudinal_series(
+    patient_id: str,
+    record_ids: Optional[List[int]] = None,
+    comparison_type: str = "assessment",
+    db_path: Optional[str] = None
+) -> Dict[str, Any]:
+    """
+    Computes multi-visit longitudinal comparison series across all patient test records.
+    Supports 1-visit (baseline), 2-visit (pairwise delta), and 3+-visit side-by-side matrices.
+    Calculates absolute delta, percentage variation, directional clinical trajectory,
+    and relative Day offsets (e.g. Day 1, Day 15, Day 20).
+    """
+    if not patient_id:
+        raise ValueError("Missing required patient_id.")
+
+    target_path = db_path or DEFAULT_DB_PATH
+    patient = get_patient_by_id(patient_id, db_path=target_path)
+    if not patient:
+        raise ValueError(f"Patient {patient_id} not found.")
+
+    is_assessment = comparison_type in ("assessment", "assessments")
+    if is_assessment:
+        # History is returned newest-first; reverse to get chronological oldest-first (Day 1 -> Day N)
+        raw_records = get_patient_history(patient_id, db_path=target_path)[::-1]
+        date_key = "created_at"
+        id_key = "assessment_id"
+    else:
+        raw_reports = get_lab_reports(patient_id=patient_id, limit=200, db_path=target_path)[::-1]
+        raw_records = raw_reports
+        date_key = "collection_date"
+        id_key = "report_id"
+
+    # Filter by specific record_ids if requested (e.g., user selected specific records)
+    if record_ids:
+        filter_set = {int(x) for x in record_ids if x is not None}
+        records = [r for r in raw_records if r.get(id_key) in filter_set]
+    else:
+        records = raw_records
+
+    if not records:
+        return {
+            "patient": patient,
+            "comparison_type": comparison_type,
+            "total_visits": 0,
+            "has_multiple_visits": False,
+            "visits": [],
+            "parameters": [],
+            "improved_count": 0,
+            "worsened_count": 0,
+            "overall_trend": "No Reports Recorded",
+            "overall_badge": "badge-neutral",
+            "clinical_synthesis": "No historical diagnostic reports found for this patient.",
+            "all_assessments": get_patient_history(patient_id, db_path=target_path),
+            "all_lab_reports": get_lab_reports(patient_id=patient_id, db_path=target_path)
+        }
+
+    # Baseline timestamp for relative Day calculations
+    base_dt = _parse_record_datetime(records[0].get("test_date") or records[0].get(date_key) or records[0].get("created_at"))
+
+    visits = []
+    for idx, rec in enumerate(records):
+        rec_dt = _parse_record_datetime(rec.get("test_date") or rec.get(date_key) or rec.get("created_at"))
+        
+        if base_dt and rec_dt:
+            days_diff = (rec_dt.date() - base_dt.date()).days
+            if idx == 0:
+                day_label = "Day 1"
+                visit_day_label = "Visit 1 (Day 1)"
+            elif days_diff > 0:
+                day_label = f"Day {days_diff + 1}"
+                visit_day_label = f"Visit {idx + 1} (Day {days_diff + 1})"
+            else:
+                day_label = "Day 1"
+                visit_day_label = f"Visit {idx + 1} (Day 1)"
+        else:
+            day_label = f"Day {idx + 1}"
+            visit_day_label = f"Visit {idx + 1}"
+
+        raw_date_str = str(rec.get("test_date") or rec.get(date_key) or rec.get("created_at") or "")
+        clean_date = raw_date_str[:10] if len(raw_date_str) >= 10 else raw_date_str
+
+        visits.append({
+            "index": idx,
+            "visit_number": idx + 1,
+            "record_id": rec.get(id_key),
+            "report_number": rec.get("report_number") or f"REC-{rec.get(id_key)}",
+            "day_label": day_label,
+            "visit_day_label": visit_day_label,
+            "header_title": f"{visit_day_label} - {clean_date}" if clean_date else visit_day_label,
+            "date": clean_date,
+            "full_timestamp": raw_date_str[:16],
+            "prediction_text": rec.get("prediction_text"),
+            "probability": rec.get("probability"),
+            "leipzig_score": rec.get("leipzig_score")
+        })
+
+    # Parameter longitudinal matrix
+    param_rows = []
+    improved_count = 0
+    worsened_count = 0
+
+    for label, col, unit, ref_range, lower_is_better in BIOMARKER_SPECS:
+        values = []
+        for rec in records:
+            val = rec.get(col)
+            if val is None and "inputs_dict" in rec:
+                feature_key = COL_TO_FEATURE_MAP.get(col, label)
+                val = rec["inputs_dict"].get(feature_key)
+            try:
+                num_val = float(val) if val is not None and str(val).strip() != "" else None
+            except (ValueError, TypeError):
+                num_val = None
+            values.append(num_val)
+
+        # Check if parameter was measured in at least one visit
+        if all(v is None for v in values):
+            continue
+
+        latest_delta = None
+        latest_pct = None
+        trend_status = "baseline"
+        trend_badge = "badge-neutral"
+        trend_text = "Baseline"
+        trend_icon = "•"
+
+        if len(records) >= 2:
+            v_prev = values[-2]
+            v_curr = values[-1]
+
+            if v_prev is not None and v_curr is not None:
+                latest_delta = round(v_curr - v_prev, 2)
+                latest_pct = round(((v_curr - v_prev) / abs(v_prev)) * 100, 1) if v_prev != 0 else 0.0
+
+                if abs(latest_delta) < 0.01:
+                    trend_status = "stable"
+                    trend_badge = "badge-neutral"
+                    trend_text = "No Change"
+                    trend_icon = "▬"
+                elif (latest_delta < 0 and lower_is_better) or (latest_delta > 0 and not lower_is_better):
+                    trend_status = "improved"
+                    trend_badge = "badge-improved"
+                    arrow = "↓" if latest_delta < 0 else "↑"
+                    sign = "+" if latest_delta > 0 else ""
+                    trend_text = f"{arrow} {sign}{latest_delta} ({sign}{latest_pct}%)"
+                    trend_icon = arrow
+                    improved_count += 1
+                else:
+                    trend_status = "worsened"
+                    trend_badge = "badge-worsened"
+                    arrow = "↑" if latest_delta > 0 else "↓"
+                    sign = "+" if latest_delta > 0 else ""
+                    trend_text = f"{arrow} {sign}{latest_delta} ({sign}{latest_pct}%)"
+                    trend_icon = arrow
+                    worsened_count += 1
+            else:
+                trend_status = "unknown"
+                trend_badge = "badge-neutral"
+                trend_text = "—"
+                trend_icon = "—"
+
+        param_rows.append({
+            "label": label,
+            "column": col,
+            "unit": unit,
+            "reference_range": ref_range,
+            "lower_is_better": lower_is_better,
+            "values": values,
+            "visit_values": values,
+            "latest_delta": latest_delta,
+            "latest_pct": latest_pct,
+            "trend_status": trend_status,
+            "trend_badge": trend_badge,
+            "trend_text": trend_text,
+            "trend_icon": trend_icon
+        })
+
+    # Overall clinical trajectory synthesis
+    n_visits = len(records)
+    if n_visits >= 2:
+        if improved_count > worsened_count:
+            overall_trend = "Therapeutic Response Confirmed"
+            overall_badge = "badge-improved"
+            clinical_synthesis = (
+                f"Therapeutic response confirmed across {n_visits} evaluation periods: "
+                "Progressive decoppering and normalization of hepatic/neurological biomarkers indicate effective therapy."
+            )
+        elif worsened_count > improved_count:
+            overall_trend = "Elevated Biomarkers / Disease Activity"
+            overall_badge = "badge-worsened"
+            clinical_synthesis = (
+                f"Biomarker trajectory across {n_visits} evaluation periods demonstrates elevated copper excretion or hepatic stress. "
+                "Review patient medication compliance, dosage adequacy, or intercurrent hepatic stress."
+            )
+        else:
+            overall_trend = "Stable Longitudinal Baseline"
+            overall_badge = "badge-neutral"
+            clinical_synthesis = (
+                f"Longitudinal monitoring across {n_visits} evaluation periods demonstrates a stable clinical baseline."
+            )
+    else:
+        overall_trend = "Baseline Assessment Recorded"
+        overall_badge = "badge-neutral"
+        clinical_synthesis = (
+            "Baseline patient assessment recorded. Subsequent follow-up tests under this Patient ID will automatically "
+            "calculate longitudinal deltas, percentage variations, and therapeutic trajectory curves."
+        )
+
+    return {
+        "patient": patient,
+        "comparison_type": comparison_type,
+        "total_visits": n_visits,
+        "has_multiple_visits": n_visits >= 2,
+        "visits": visits,
+        "parameters": param_rows,
+        "improved_count": improved_count,
+        "worsened_count": worsened_count,
+        "overall_trend": overall_trend,
+        "overall_badge": overall_badge,
+        "clinical_synthesis": clinical_synthesis,
+        "all_assessments": get_patient_history(patient_id, db_path=target_path),
+        "all_lab_reports": get_lab_reports(patient_id=patient_id, db_path=target_path)
     }
 
 

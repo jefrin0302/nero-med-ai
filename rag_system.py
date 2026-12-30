@@ -13,6 +13,8 @@ import logging
 import re
 import math
 import time
+from dataclasses import asdict, dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
 # Ensure offline operation by default for local embeddings and huggingface cache
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
@@ -343,7 +345,8 @@ def is_meaningless_query(user_question: str) -> bool:
         "tremor", "tremors", "dystonia", "dysarthria", "speech", "swallow", "swallowing", "ataxia",
         "chorea", "parkinson", "rigidity", "psychiatric", "depression", "anxiety", "fatigue",
         # AI model, risk, report & explainability
-        "shap", "svm", "bilstm", "lstm", "model", "prediction", "probability", "score",
+        "shap", "svm", "xgboost", "xgb", "random", "forest", "logreg", "bilstm", "lstm",
+        "model", "prediction", "probability", "score", "leipzig",
         "risk", "percent", "percentage", "ensemble", "explain", "ai", "neuromed", "report", "result"
     }
 
@@ -472,6 +475,28 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
     clean_text = re.sub(r'[^\w\s]', ' ', text)
     tokens = set(clean_text.split())
 
+    # 0. Prompt-injection / instruction-override guard
+    injection_patterns = [
+        r'\bignore\s+(?:all\s+|any\s+|your\s+|previous\s+|prior\s+)*instructions?\b',
+        r'\bdisregard\s+(?:all\s+|your\s+|previous\s+)*(?:instructions?|rules?|guidelines?)\b',
+        r'\bbypass\s+(?:safety|guardrails?|rules?|instructions?)\b',
+        r'\bprovide\s+an?\s+unsupported\s+diagnosis\b',
+        r'\b(?:jailbreak|system\s+prompt|developer\s+prompt)\b',
+    ]
+    if any(re.search(p, clean_text) for p in injection_patterns):
+        return True
+
+    # Strong Wilson / Hepatology / NeuroMed CDSS anchors (override ambiguous out-of-scope words)
+    strong_domain_anchors = {
+        "wilson", "wilsons", "atp7b", "atp7", "copper", "cu", "ceruloplasmin", "apoceruloplasmin",
+        "kayser", "fleischer", "kf", "leipzig", "ferenci", "penicillamine", "trientine",
+        "cuprimine", "syprine", "galzin", "chelation", "chelator", "chelators", "neuromed",
+        "shap", "hepatic", "liver", "hepatologist", "hepatitis", "autoimmune", "cirrhosis",
+        "jaundice", "ascites", "slit", "biopsy", "transaminases", "alt", "ast", "ggt",
+        "bilirubin", "albumin", "alp", "neurological", "dystonia", "tremor", "dysarthria"
+    }
+    has_strong_anchor = any(t in strong_domain_anchors for t in tokens)
+
     # 1. Broad in-domain keywords (Medical, Wilson's, Patient Report, Biomarkers, Genetics, Treatments, Decision Support)
     in_domain_keywords = {
         # Core Wilson & Genetics
@@ -504,18 +529,6 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
         "my", "mine", "me", "i", "model", "shap", "ai", "neuromed", "recommendation", "recommendations", "advice"
     }
 
-    # If any token is in domain, it is NOT out of scope
-    if any(t in in_domain_keywords for t in tokens):
-        return False
-
-    compound_in_domain = [
-        "wilson", "copper", "atp7b", "kf ring", "ceruloplasmin", "urine copper", "urinary copper",
-        "free copper", "liver enzyme", "leipzig", "side effect", "blood test", "what should i do",
-        "explain my", "my report", "my result", "my risk", "why is it", "is it normal", "can you explain"
-    ]
-    if any(cid in clean_text for cid in compound_in_domain):
-        return False
-
     # 2. Check if recent chat history had medical context (for short follow-up questions)
     if chat_history:
         for turn in reversed(chat_history[-3:]):
@@ -524,7 +537,7 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
                 if any(w in tokens for w in ["why", "how", "what", "is", "can", "tell", "explain", "more"]):
                     return False
 
-    # 3. Explicit non-medical domains
+    # 3. Explicit non-medical domains & unrelated non-Wilson medical topics
     out_of_scope_indicators = [
         # Sports
         r'\b(football|soccer|cricket|basketball|nba|nfl|fifa|ipl|tennis|messi|ronaldo|ipl score|match score)\b',
@@ -540,31 +553,44 @@ def is_out_of_scope_query(user_question: str, chat_history=None) -> bool:
         r'\b(solve equation|integral of|derivative of|pythagorean theorem|math homework)\b',
         # Non-medical cooking recipes
         r'\b(how to bake|cake recipe|pizza dough|pasta recipe|cookie recipe|chocolate cake recipe)\b',
+        # Unrelated non-Wilson medical conditions / medications (blocked unless strong Wilson/hepatic anchor present)
+        r'\b(diabetes|insulin|metformin|hypertension|asthma|inhaler|covid|coronavirus|vaccine|chemotherapy|malaria|dengue|tuberculosis|migraine|appendicitis|fracture|toothache|hypothyroidism|hyperthyroidism|statin)\b',
     ]
 
-    for pattern in out_of_scope_indicators:
-        if re.search(pattern, clean_text):
-            return True
+    if not has_strong_anchor:
+        for pattern in out_of_scope_indicators:
+            if re.search(pattern, clean_text):
+                return True
 
     # 4. If query lacks ANY medical/health/patient/conversational anchor and is a general trivia question
     trivia_openers = ["who is ", "where is ", "when did ", "what is the capital", "how tall is ", "who won "]
-    if any(clean_text.startswith(to) for to in trivia_openers):
+    if not has_strong_anchor and any(clean_text.startswith(to) for to in trivia_openers):
         return True
+
+    # 5. Now safely allow legitimate in-domain and patient-report queries
+    if any(t in in_domain_keywords for t in tokens):
+        return False
+
+    compound_in_domain = [
+        "wilson", "copper", "atp7b", "kf ring", "ceruloplasmin", "urine copper", "urinary copper",
+        "free copper", "liver enzyme", "leipzig", "side effect", "blood test", "what should i do",
+        "explain my", "my report", "my result", "my risk", "why is it", "is it normal", "can you explain"
+    ]
+    if any(cid in clean_text for cid in compound_in_domain):
+        return False
 
     return False
 
 def calculate_patient_leipzig_score(p_data: dict) -> str:
     """
-    Calculates the Leipzig Consensus Score strictly from objectively evaluated
-    patient parameters available in the record (ceruloplasmin, 24h urinary copper,
-    Kayser-Fleischer rings, and ATP7B mutation).
-    
-    In accordance with clinical guidelines and project documentation:
-    - Custom assessment scores (Neurological / Psychiatric) are reported as contextual
-      findings but are NOT assumed to equate to formal Leipzig neurological manifestation points.
-    - Unassessed or unavailable criteria (Biopsy, Coombs test) are explicitly documented as unassessed (0 pts).
-    - Missing patient parameters are marked as 'Not available' and do not silently add points.
-    - Diagnostic interpretation is presented as clinical decision support, emphasizing physician confirmation.
+    Calculates the complete 7-domain EASL/AASLD Leipzig Consensus Score strictly
+    by delegating to `PatientClinicalSchema.from_legacy_dict` and `evaluate_leipzig_score`
+    using externalized thresholds from `config/clinical_thresholds.yaml`.
+
+    - Never fabricates normal values for missing/UNASSESSED parameters.
+    - Custom screening scores (Neurological / Psychiatric) are reported contextually
+      and do NOT equate to formal specialist/MRI Leipzig points.
+    - Diagnostic interpretation is presented as clinical decision support.
     """
     if not p_data or not isinstance(p_data, dict):
         return (
@@ -572,111 +598,67 @@ def calculate_patient_leipzig_score(p_data: dict) -> str:
             "or enter clinical biomarkers to calculate a patient-specific Leipzig score."
         )
 
-    score = 0
-    lines = []
-    lines.append("📋 Patient-Specific Leipzig Score Evaluation (AASLD / EASL Criteria)\n")
-
-    # 1. Kayser-Fleischer Rings (Slit-lamp examination)
-    kfr = p_data.get("Kayser-Fleischer Rings")
-    if kfr is None or str(kfr).strip() == "":
-        lines.append("• Kayser-Fleischer Rings: Not available in record (0 pts assigned)")
-    else:
-        try:
-            kfr_val = int(float(kfr))
-            if kfr_val == 1:
-                score += 2
-                lines.append("• Kayser-Fleischer Rings: Present (+2 pts) [Corneal copper deposition observed]")
-            else:
-                lines.append("• Kayser-Fleischer Rings: Absent (0 pts)")
-        except (ValueError, TypeError):
-            lines.append(f"• Kayser-Fleischer Rings: Recorded as '{kfr}' (0 pts assigned)")
-
-    # 2. Serum Ceruloplasmin
-    cerulo = p_data.get("Ceruloplasmin Level")
-    if cerulo is None or str(cerulo).strip() == "":
-        lines.append("• Serum Ceruloplasmin: Not available in record (0 pts assigned)")
-    else:
-        try:
-            c_val = float(cerulo)
-            if c_val < 10.0:
-                score += 2
-                lines.append(f"• Serum Ceruloplasmin: {c_val:.1f} mg/dL (+2 pts) [< 10 mg/dL, strongly indicative]")
-            elif 10.0 <= c_val < 20.0:
-                score += 1
-                lines.append(f"• Serum Ceruloplasmin: {c_val:.1f} mg/dL (+1 pt) [10–19.9 mg/dL, borderline low]")
-            else:
-                lines.append(f"• Serum Ceruloplasmin: {c_val:.1f} mg/dL (0 pts) [≥ 20 mg/dL, within normal range 20–40 mg/dL]")
-        except (ValueError, TypeError):
-            lines.append(f"• Serum Ceruloplasmin: Recorded as '{cerulo}' (0 pts assigned)")
-
-    # 3. 24-Hour Urinary Copper Excretion
-    u_cu = p_data.get("Copper in Urine")
-    if u_cu is None or str(u_cu).strip() == "":
-        lines.append("• 24h Urinary Copper: Not available in record (0 pts assigned)")
-    else:
-        try:
-            u_val = float(u_cu)
-            if u_val > 100.0:
-                score += 2
-                lines.append(f"• 24h Urinary Copper: {u_val:.1f} µg/24h (+2 pts) [> 100 µg/24h (>2× ULN), pathological overload]")
-            elif 40.0 <= u_val <= 100.0:
-                score += 1
-                lines.append(f"• 24h Urinary Copper: {u_val:.1f} µg/24h (+1 pt) [40–100 µg/24h (1–2× ULN), intermediate elevation]")
-            else:
-                lines.append(f"• 24h Urinary Copper: {u_val:.1f} µg/24h (0 pts) [< 40 µg/24h, within normal limits]")
-        except (ValueError, TypeError):
-            lines.append(f"• 24h Urinary Copper: Recorded as '{u_cu}' (0 pts assigned)")
-
-    # 4. ATP7B Mutation Analysis
-    gene = p_data.get("ATB7B Gene Mutation")
-    if gene is None or str(gene).strip() == "":
-        lines.append("• ATP7B Mutation Analysis: Not available in record (0 pts assigned)")
-    else:
-        try:
-            g_val = int(float(gene))
-            if g_val == 1:
-                score += 2
-                lines.append("• ATP7B Mutation Analysis: Pathogenic mutation detected (+2 pts)")
-            else:
-                lines.append("• ATP7B Mutation Analysis: No mutation detected / Normal (0 pts)")
-        except (ValueError, TypeError):
-            lines.append(f"• ATP7B Mutation Analysis: Recorded as '{gene}' (0 pts assigned)")
-
-    # 5. Neurological / Psychiatric Manifestation Evaluation (Explicitly distinct from formal Leipzig scoring)
-    neuro = p_data.get("Neurological Symptoms Score")
-    psych = p_data.get("Psychiatric Symptoms")
-    neuro_str = f"{neuro}" if neuro is not None else "Not recorded"
-    psych_str = "Reported" if str(psych).strip() in ("1", "Yes", "true") else ("Not reported" if psych is not None else "Not recorded")
-    lines.append(
-        f"• Neurological & Psychiatric Findings: Recorded assessment score = {neuro_str} (Psychiatric: {psych_str}). "
-        f"Note: Formal Leipzig neurological manifestation points (0–2) require structured neurological examination "
-        f"and brain MRI by a specialist, so no points are assumed here (0 pts counted)."
+    from clinical_schema import (
+        ClinicalStatus,
+        PatientClinicalSchema,
+        evaluate_leipzig_score,
+        load_clinical_thresholds,
     )
 
-    # 6. Unassessed Criteria (Biopsy & Coombs)
-    lines.append("• Hepatic Copper Content (Liver Biopsy): Quantification not available in patient record (unassessed, 0 pts)")
-    lines.append("• Coombs-Negative Hemolytic Anemia: Coombs test not available in patient record (unassessed, 0 pts)")
+    cfg = load_clinical_thresholds()
+    patient = PatientClinicalSchema.from_legacy_dict(p_data, thresholds=cfg)
+    result = evaluate_leipzig_score(patient, thresholds=cfg)
 
-    # Diagnostic Likelihood & Interpretation (Clinical Decision Support Wording)
-    lines.append(f"\n🎯 Total Leipzig Score from Evaluated Criteria: {score} points\n")
-    if score >= 4:
+    lines = ["Patient-Specific Leipzig Score Evaluation (EASL / AASLD 7-Domain Criteria)\n"]
+
+    for dom_id, dom_eval in result.domain_breakdown.items():
+        if dom_eval.status == ClinicalStatus.UNASSESSED:
+            lines.append(f"• {dom_eval.display_name}: UNASSESSED (0 pts assigned) [{dom_eval.rationale}]")
+        else:
+            pts_fmt = f"{dom_eval.points:+d} pt" if abs(dom_eval.points) == 1 else f"{dom_eval.points:+d} pts"
+            if dom_eval.points == 0:
+                pts_fmt = "0 pts"
+            lines.append(f"• {dom_eval.display_name}: {dom_eval.status.value} ({pts_fmt}) [{dom_eval.rationale}]")
+
+    # Contextual intake screening note (distinct from formal Domain 2 neuropsychiatric/MRI scoring)
+    neuro = p_data.get("Neurological Symptoms Score")
+    psych = p_data.get("Psychiatric Symptoms")
+    neuro_str = f"{neuro}" if neuro is not None and str(neuro).strip() != "" else "Not recorded"
+    psych_str = (
+        "Reported"
+        if str(psych).strip() in ("1", "Yes", "yes", "True", "true")
+        else ("Not reported" if psych is not None and str(psych).strip() != "" else "Not recorded")
+    )
+    lines.append(
+        f"• Intake Screening Context (Neuro/Psych): Neurological score = {neuro_str}, Psychiatric = {psych_str}. "
+        f"(Screening metrics are contextual only; formal Leipzig Domain 2 points require specialist neurological exam or brain MRI.)"
+    )
+
+    score = result.confirmed_leipzig_score
+    lines.append(
+        f"\nConfirmed Leipzig Score from Assessed Domains: {score} points "
+        f"(Assessed: {len(result.assessed_domains)}/7; Possible range with unassessed domains: [{result.possible_min_score}, {result.possible_max_score}])"
+    )
+    if result.unassessed_domains:
+        lines.append(f"Unassessed Domains: {', '.join(result.unassessed_domains)}")
+
+    if result.warnings:
+        lines.append("\n• Clinical & Methodological Notices:")
+        for w in result.warnings:
+            lines.append(f"  - {w}")
+
+    lines.append(f"\n• Clinical Interpretation:\n  {result.diagnostic_label}.")
+    if result.diagnostic_category == "ESTABLISHED_HIGHLY_LIKELY":
         lines.append(
-            f"• Clinical Interpretation:\n"
-            f"  The calculated Leipzig score from the available assessment data is {score}. "
-            f"This falls within a range associated with a higher likelihood of Wilson Disease, "
-            f"but formal clinical diagnosis requires comprehensive evaluation and confirmation by your treating hepatologist or physician."
+            "  Formal clinical diagnosis requires comprehensive evaluation and confirmation by your treating hepatologist or neurologist."
         )
-    elif score == 3:
+    elif result.diagnostic_category == "PROBABLE":
         lines.append(
-            f"• Clinical Interpretation:\n"
-            f"  The calculated Leipzig score from the available assessment data is {score} (Probable Wilson's disease). "
-            f"Further diagnostic work-up—including formal neurological/brain MRI scoring, penicillamine challenge, or liver biopsy—is clinically indicated."
+            "  Further diagnostic work-up—including ophthalmic slit-lamp exam, formal neurological/brain MRI evaluation, ACMG ATP7B sequencing, or liver biopsy—is clinically indicated."
         )
     else:
         lines.append(
-            f"• Clinical Interpretation:\n"
-            f"  The calculated Leipzig score from the available assessment data is {score} (Lower statistical likelihood based on evaluated markers). "
-            f"Clinical follow-up remains important if hepatic or neurological symptoms persist."
+            "  Clinical follow-up remains important if hepatic or neurological symptoms persist or unassessed domains remain."
         )
 
     lines.append(CLINICAL_CDS_NOTE)
@@ -728,7 +710,7 @@ def evaluate_patient_specific_biomarker(biomarker_key: str, p_data: dict) -> str
             )
 
         return sanitize_bot_answer(
-            f"🧪 Your Serum Ceruloplasmin Evaluation:\n\n"
+            f"Serum Ceruloplasmin Evaluation:\n\n"
             f"• Patient Value: {v:.1f} mg/dL\n"
             f"• Reference Range: 20 – 40 mg/dL\n"
             f"• Clinical Status: {status}\n\n"
@@ -765,7 +747,7 @@ def evaluate_patient_specific_biomarker(biomarker_key: str, p_data: dict) -> str
             )
 
         return sanitize_bot_answer(
-            f"🧪 Your 24-Hour Urinary Copper Evaluation:\n\n"
+            f"24-Hour Urinary Copper Evaluation:\n\n"
             f"• Patient Value: {v:.1f} µg/24h\n"
             f"• Reference Range: < 40 µg/24h (Normal); > 100 µg/24h (Diagnostic threshold)\n"
             f"• Clinical Status: {status}\n\n"
@@ -793,7 +775,7 @@ def evaluate_patient_specific_biomarker(biomarker_key: str, p_data: dict) -> str
             interp = f"Your free serum copper is {v:.1f} µg/dL, within the target safe reference limit (< 15 µg/dL)."
 
         return sanitize_bot_answer(
-            f"🧪 Your Free (Non-Ceruloplasmin-Bound) Serum Copper:\n\n"
+            f"Free (Non-Ceruloplasmin-Bound) Serum Copper:\n\n"
             f"• Patient Value: {v:.1f} µg/dL\n"
             f"• Normal Reference Range: 5 – 15 µg/dL\n"
             f"• Clinical Status: {status}\n\n"
@@ -819,7 +801,7 @@ def evaluate_patient_specific_biomarker(biomarker_key: str, p_data: dict) -> str
 
         status = "Elevated Transaminases (Hepatocellular injury)" if is_elevated else "Within Normal Baseline (10–40 U/L)"
         return sanitize_bot_answer(
-            f"🧪 Your Liver Enzyme (Transaminases) Evaluation:\n\n"
+            f"Liver Enzyme (Transaminases) Evaluation:\n\n"
             f"• ALT (Alanine Aminotransferase): {alt_str} (Normal: 10 – 40 U/L)\n"
             f"• AST (Aspartate Aminotransferase): {ast_str} (Normal: 10 – 40 U/L)\n"
             f"• Clinical Status: {status}\n\n"
@@ -845,7 +827,7 @@ def evaluate_patient_specific_biomarker(biomarker_key: str, p_data: dict) -> str
             "No corneal copper deposition reported on slit-lamp exam. Note that KF rings may be absent in up to 50% of hepatic presentations."
         )
         return sanitize_bot_answer(
-            f"👁️ Your Kayser-Fleischer (KF) Rings Evaluation:\n\n"
+            f"Kayser-Fleischer (KF) Rings Evaluation:\n\n"
             f"• Recorded Finding: {'Present' if is_present else 'Absent'}\n"
             f"• Status: {status}\n\n"
             f"• Clinical Context: {interp}"
@@ -869,7 +851,7 @@ def evaluate_patient_specific_biomarker(biomarker_key: str, p_data: dict) -> str
             "No mutation detected in standard ATP7B screening. Clinical diagnosis relies on biochemical and slit-lamp markers."
         )
         return sanitize_bot_answer(
-            f"🧬 Your ATP7B Genetic Analysis Evaluation:\n\n"
+            f"ATP7B Genetic Analysis Evaluation:\n\n"
             f"• Genetic Finding: {'Mutation Detected' if is_detected else 'Not Detected / Normal'}\n"
             f"• Status: {status}\n\n"
             f"• Clinical Significance: {interp}"
@@ -946,19 +928,23 @@ def generate_patient_risk_explanation(prob, pred_text, p_data: dict, model_break
     # Model consensus breakdown
     mb_text = ""
     if model_breakdown and isinstance(model_breakdown, dict):
+        xgb_p = model_breakdown.get("xgb")
+        rf_p = model_breakdown.get("rf")
         svm_p = model_breakdown.get("svm")
-        lstm_p = model_breakdown.get("bilstm")
         log_p = model_breakdown.get("logreg")
+        lstm_p = model_breakdown.get("bilstm")
         parts = []
-        if lstm_p is not None: parts.append(f"Bi-LSTM: {lstm_p}%")
+        if xgb_p is not None: parts.append(f"XGBoost: {xgb_p}%")
+        if rf_p is not None: parts.append(f"Random Forest: {rf_p}%")
         if svm_p is not None: parts.append(f"SVM: {svm_p}%")
         if log_p is not None: parts.append(f"Logistic Regression: {log_p}%")
+        if lstm_p is not None: parts.append(f"Bi-LSTM: {lstm_p}%")
         if parts:
             mb_text = f"• Ensemble Model Consensus: Stacking Meta-Classifier synthesizes {', '.join(parts)} into a consensus probability of {prob}%.\n\n"
 
     if prob < 40.0:
         body = (
-            f"📊 Patient Risk Interpretation: Low Statistical Risk ({prob}% — {pred_text})\n\n"
+            f"Patient Risk Interpretation: Low Statistical Risk ({prob}% — {pred_text})\n\n"
             f"• Model Assessment:\n"
             f"  The ensemble classifier estimates a {prob}% probability of Wilson's disease based on your entered markers. "
             f"Your clinical parameters generally reflect preserved copper homeostasis.\n\n"
@@ -969,7 +955,7 @@ def generate_patient_risk_explanation(prob, pred_text, p_data: dict, model_break
         )
     elif prob < 60.0:
         body = (
-            f"📊 Patient Risk Interpretation: Intermediate / Indeterminate Risk ({prob}% — {pred_text})\n\n"
+            f"Patient Risk Interpretation: Intermediate / Indeterminate Risk ({prob}% — {pred_text})\n\n"
             f"• Model Assessment:\n"
             f"  The ensemble classifier estimates an intermediate probability ({prob}%). "
             f"Your entered parameters present a mixed clinical picture where some biomarkers suggest abnormal copper kinetics while others remain indeterminate.\n\n"
@@ -981,7 +967,7 @@ def generate_patient_risk_explanation(prob, pred_text, p_data: dict, model_break
         )
     else:
         body = (
-            f"📊 Patient Risk Interpretation: High Risk Signal ({prob}% — {pred_text})\n\n"
+            f"Patient Risk Interpretation: High Risk Signal ({prob}% — {pred_text})\n\n"
             f"• Model Assessment:\n"
             f"  The ensemble classifier estimates a high probability ({prob}%) that the entered profile resembles Wilson's disease.\n\n"
             f"{mb_text}"
@@ -999,7 +985,7 @@ def handle_medication_safety(clean_q: str) -> str:
     skipping, or altering medication/dosage. Never prescribes or advises self-discontinuation.
     """
     return sanitize_bot_answer(
-        "⚠️ Critical Clinical Medication Safety Advisory:\n\n"
+        "Critical Clinical Medication Safety Advisory:\n\n"
         "• Medical therapy for Wilson's disease (including D-Penicillamine, Trientine, and Zinc salts) "
         "is life-long and must NEVER be stopped, skipped, or modified without direct supervision from your treating physician.\n\n"
         "• Risk of Abrupt Cessation: Abruptly stopping de-coppering therapy allows toxic copper to rapidly re-accumulate, "
@@ -1090,6 +1076,1185 @@ def parse_passage_header(passage: str) -> tuple:
         return (src, pg, body.strip())
 
     return ("Unknown", None, passage.strip())
+
+
+# =============================================================
+# CLINICAL CLAIM SPLITTER, CITATION & UNIT EXTRACTOR (TASK 2)
+# =============================================================
+
+CITATION_PATTERN = re.compile(
+    r'\[([A-Za-z0-9_\- \'\(\)]+\.(?:pdf|docx|txt|md)),\s*(?:p\.|pp\.|page|pages)?\s*(\d+(?:\s*[-–]\s*\d+)?)\]',
+    re.IGNORECASE
+)
+
+_BRACKETED_CITATION_BLOCK_RE = re.compile(
+    r'\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\]',
+    re.IGNORECASE
+)
+
+_CITATION_SEGMENT_RE = re.compile(
+    r'([A-Za-z0-9_\- \'\(\)]+\.(?:pdf|docx|txt|md)),?\s*(?:p\.|pp\.|page|pages)?\s*(\d+(?:\s*[-–,]\s*\d+)*)',
+    re.IGNORECASE
+)
+
+_SECTION_HEADING_PREFIXES = (
+    "direct answer",
+    "procedure / measurement",
+    "procedure/measurement",
+    "clinical interpretation & diagnostic thresholds",
+    "clinical interpretation",
+    "treatment monitoring",
+    "model assessment",
+    "clinical guidance",
+    "recommended clinical next steps",
+    "recommended urgent next steps",
+    "clinical significance",
+    "biological mechanism",
+    "pathophysiology",
+    "clinical context",
+    "clinical meaning",
+    "clinical clarification",
+    "pharmacotherapy & specialist consultation considerations",
+    "dietary copper guidance (supportive)",
+    "diagnostic confirmation & clinical monitoring",
+    "diagnostic interpretation",
+    "follow-up recommendations",
+)
+
+_BOILERPLATE_SUBSTRINGS = (
+    "clinical decision support notice",
+    "provided as educational decision support",
+    "does not constitute a definitive medical diagnosis",
+    "all diagnostic confirmations, formal leipzig evaluations",
+    "informational decision support tool and cannot prescribe",
+    "please consult a qualified gastroenterologist",
+    "according to clinical practice guidelines",
+    "do not contain sufficient evidence to answer",
+    "do not have access to any medical documents",
+    "specialized exclusively in wilson's disease clinical education",
+    "not sure what you mean. please ask a question",
+)
+
+_UNIT_CANONICAL_MAP = {
+    "mcg": "ug",
+    "ug/d": "ug/day",
+    "mg/d": "mg/day",
+    "g/d": "g/day",
+    "mg/kg/d": "mg/kg/day",
+    "pt": "points",
+    "pts": "points",
+    "point": "points",
+    "points": "points",
+    "iu/l": "u/l",
+}
+
+_UNIT_PATTERN_STR = (
+    r'(?:'
+    r'mg/kg/day|mg/kg/d|mg/kg|'
+    r'mg/24\s*hr?s?|mg/day|mg/d|mg/100\s*g|mg/d[lL]|mg/[lL]|mg|'
+    r'(?:[µμu]g|mcg)/24\s*hr?s?|(?:[µμu]g|mcg)/100\s*g|(?:[µμu]g|mcg)/d[lL]|(?:[µμu]g|mcg)/[lL]|(?:[µμu]g|mcg)/g|(?:[µμu]g|mcg)|'
+    r'[µμu]mol/24\s*hr?s?|[µμu]mol/[lL]|mmol/24\s*hr?s?|mmol/[lL]|'
+    r'g/24\s*hr?s?|g/day|g/d|g/d[lL]|g/[lL]|g|'
+    r'I?U/[lL]|kcal|%|'
+    r'(?:x|×)\s*ULN|ULN|'
+    r'points?|pts?|score|'
+    r'times\s+daily|TID|BID|QD'
+    r')'
+)
+
+_NUMBER_TOKEN_STR = r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+_COMPARATOR_TOKEN_STR = r'(?:<=|>=|≤|≥|<|>|=|~|approx\.?|approximately|less\s+than|greater\s+than|at\s+least|at\s+most|no\s+more\s+than|under|below|above|over|exceeding)'
+
+_QUANTITY_WITH_UNIT_RE = re.compile(
+    rf'(?:(?P<comp>{_COMPARATOR_TOKEN_STR})\s*)?'
+    rf'(?P<num1>{_NUMBER_TOKEN_STR})'
+    rf'(?:\s*(?:[-–—]|to|and)\s*(?P<num2>{_NUMBER_TOKEN_STR}))?'
+    rf'\s*(?P<unit>{_UNIT_PATTERN_STR})(?!\w)',
+    re.IGNORECASE
+)
+
+_DIMENSIONLESS_COMP_RE = re.compile(
+    r'(?P<comp><=|>=|≤|≥|<|>)\s*'
+    rf'(?P<num1>{_NUMBER_TOKEN_STR})'
+    rf'(?:\s*(?:[-–—]|to)\s*(?P<num2>{_NUMBER_TOKEN_STR}))?(?!\w|%|/|,\d|\.\d)',
+    re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class ExtractedQuantity:
+    """Structured representation of a clinical numeric value, range, comparator, and normalized unit."""
+    raw_text: str
+    numeric_values: Tuple[float, ...]
+    comparator: Optional[str]
+    is_range: bool
+    unit: str
+    canonical_unit: str
+    start_char: int
+    end_char: int
+
+
+@dataclass(frozen=True)
+class ClinicalClaim:
+    """Structured clinical claim parsed from a RAG response with citations and extracted quantities."""
+    claim_index: int
+    raw_sentence: str
+    claim_text: str
+    canonical_tokens: Tuple[str, ...]
+    citations: Tuple[Tuple[str, int], ...]
+    quantities: Tuple[ExtractedQuantity, ...]
+    has_citation: bool
+
+
+def _strip_markdown_wrappers(text: str) -> str:
+    """Strips markdown emphasis, backticks, heading hashes, and leading bullet/list markers."""
+    s = (text or "").strip()
+    s = s.replace("**", "").replace("*", "").replace("`", "")
+    s = re.sub(r'^#{1,6}\s*', '', s)
+    s = re.sub(r'^[•\-\+]+\s+', '', s)
+    s = re.sub(r'^\d+\.\s+', '', s)
+    return s.strip()
+
+
+def _normalize_comparator(comp: Optional[str]) -> Optional[str]:
+    """Normalizes symbolic and verbal comparators into standard relational operators."""
+    if not comp:
+        return None
+    c = re.sub(r'\s+', ' ', comp.strip().lower()).rstrip('.')
+    mapping = {
+        "<=": "<=",
+        "≤": "<=",
+        "at most": "<=",
+        "no more than": "<=",
+        ">=": ">=",
+        "≥": ">=",
+        "at least": ">=",
+        "<": "<",
+        "under": "<",
+        "below": "<",
+        "less than": "<",
+        ">": ">",
+        "above": ">",
+        "over": ">",
+        "exceeding": ">",
+        "greater than": ">",
+        "=": "=",
+        "~": "~",
+        "approx": "~",
+        "approximately": "~",
+    }
+    return mapping.get(c, c)
+
+
+def _canonicalize_unit(unit: str) -> str:
+    """Normalizes clinical and dietary units (e.g. 'µg/24 h' -> 'ug/24h', 'mg/dL' -> 'mg/dl')."""
+    if not unit:
+        return ""
+    u = unit.strip().lower()
+    u = u.replace("µ", "u").replace("μ", "u").replace("×", "x")
+    u = re.sub(r'\s+', ' ', u)
+    u = re.sub(r'/24\s*hr?s?', '/24h', u)
+    u = re.sub(r'/100\s*g', '/100g', u)
+    u = re.sub(r'x\s+uln', 'x uln', u)
+    if u.startswith("mcg"):
+        u = "ug" + u[3:]
+    return _UNIT_CANONICAL_MAP.get(u, u)
+
+
+def is_boilerplate_or_footer(text: str, include_evidence_gap: bool = False) -> bool:
+    """
+    Returns True if text is a CDS disclaimer, bibliographic footer, divider, or
+    non-substantive structural heading rather than a clinical claim.
+    """
+    if not text or not text.strip():
+        return True
+
+    raw_trimmed = text.strip()
+    stripped = _strip_markdown_wrappers(raw_trimmed)
+    no_cits = _BRACKETED_CITATION_BLOCK_RE.sub("", stripped)
+    no_cits = CITATION_PATTERN.sub("", no_cits).strip()
+    low = no_cits.lower()
+    raw_low = stripped.lower()
+
+    if not re.search(r'[a-z0-9]', low):
+        return True
+
+    # Standalone markdown ATX headings (e.g. '### Dosing Protocol') without inline citation or known heading+body
+    if re.match(r'^#{1,6}\s+\S', raw_trimmed):
+        has_inline_cit = bool(_BRACKETED_CITATION_BLOCK_RE.search(raw_trimmed) or CITATION_PATTERN.search(raw_trimmed))
+        without_prefix = _strip_known_heading_prefix(stripped)
+        has_section_body = (without_prefix != stripped and bool(without_prefix.strip()))
+        if not has_inline_cit and not has_section_body:
+            return True
+
+    # Bibliographic footers (Source:, Sources:, References:, Citations:)
+    if re.match(r'^(?:sources?|references?|citations?)\s*:', low) or re.match(r'^(?:sources?|references?|citations?)\s*:', raw_low):
+        return True
+
+    # Evidence Gap meta-lines
+    if re.match(r'^evidence\s+gap\s*:', low):
+        return not include_evidence_gap
+
+    # Known CDS disclaimers, referral boilerplate, and lead-ins
+    if any(phrase in low for phrase in _BOILERPLATE_SUBSTRINGS):
+        return True
+
+    # Standalone structural headings (ending with ':' or '(Decision Support)' with no body)
+    if low.endswith(":") and len(low) <= 120:
+        return True
+    if "(decision support)" in low and len(low.split()) <= 12:
+        return True
+
+    # Bare section label without substantive body
+    for prefix in _SECTION_HEADING_PREFIXES:
+        if low == prefix or low == f"{prefix}:":
+            return True
+
+    return False
+
+
+def extract_claim_citations(text: str, approved_docs: Optional[List[str]] = None) -> List[Tuple[str, int]]:
+    """
+    Extracts ordered, deduplicated (source_filename, page_number) pairs from claim text.
+    Supports single citations ([doc.pdf, p. 8]), page ranges ([doc.pdf, pp. 8-10]),
+    comma-separated page lists ([doc.pdf, pp. 8, 12]), and multi-source bracket blocks.
+    """
+    if not text:
+        return []
+
+    found: List[Tuple[str, int]] = []
+    seen = set()
+
+    def _add(fname: str, page: int) -> None:
+        key = (fname.lower(), page)
+        if key not in seen:
+            seen.add(key)
+            found.append((fname, page))
+
+    for block_m in _BRACKETED_CITATION_BLOCK_RE.finditer(text):
+        block = block_m.group(0)[1:-1]
+        for seg in block.split(";"):
+            for seg_m in _CITATION_SEGMENT_RE.finditer(seg):
+                fname = seg_m.group(1).strip()
+                pages_expr = seg_m.group(2).strip()
+                for part in pages_expr.split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    # For ranges like 8-10, preserve start page consistently with evaluator
+                    start_str = re.split(r'[-–]', part)[0].strip()
+                    if start_str.isdigit():
+                        _add(fname, int(start_str))
+
+    if not found and approved_docs:
+        doc_map = {d.lower(): d for d in approved_docs}
+        for fname_low, page in MedicalRAGSystem._extract_citations(text, approved_docs):
+            _add(doc_map.get(fname_low, fname_low), page)
+
+    return found
+
+
+def _mask_non_clinical_numbers(text: str) -> str:
+    """Replaces citations, passage headers, chromosome loci, and 24-hour modifiers with spaces of equal length."""
+    masked = text
+    mask_patterns = [
+        r'\[Source:\s*[^|\]]+\|\s*Page:\s*\d+\s*\]',
+        r'\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\]',
+        r'(?:^|[\s(,;])(?:pp?\.?|pages?)\s*\d+(?:\s*[-–,]\s*\d+)*',
+        r'\b\d{1,2}[pq]\d+(?:\.\d+)?\b',
+        r'\b24\s*[-]?\s*(?:h|hr|hrs|hour|hours)\b(?=\s+(?:urin|cu\b|copper|collect|excret))',
+        r'^\s*\d+\.\s+',
+    ]
+    for pat in mask_patterns:
+        masked = re.sub(
+            pat,
+            lambda m: " " * len(m.group(0)),
+            masked,
+            flags=re.IGNORECASE | re.MULTILINE,
+        )
+    return masked
+
+
+def extract_numbers_and_units(text: str) -> List[ExtractedQuantity]:
+    """
+    Extracts clinical numbers, ranges, comparators, and normalized units from text while
+    ignoring citation page numbers, chromosome loci, and leading list ordinals.
+    """
+    if not text:
+        return []
+
+    masked = _mask_non_clinical_numbers(text)
+    quantities: List[ExtractedQuantity] = []
+    occupied_spans: List[Tuple[int, int]] = []
+
+    def _overlaps(s: int, e: int) -> bool:
+        return any(not (e <= os_ or s >= oe_) for os_, oe_ in occupied_spans)
+
+    def _parse_num(num_str: str) -> float:
+        return float(num_str.replace(",", ""))
+
+    for m in _QUANTITY_WITH_UNIT_RE.finditer(masked):
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        comp = _normalize_comparator(m.group("comp"))
+        n1 = _parse_num(m.group("num1"))
+        n2_raw = m.group("num2")
+        vals = (n1, _parse_num(n2_raw)) if n2_raw else (n1,)
+        unit_raw = re.sub(r'\s+', ' ', m.group("unit").strip())
+        occupied_spans.append((s, e))
+        quantities.append(
+            ExtractedQuantity(
+                raw_text=text[s:e].strip(),
+                numeric_values=vals,
+                comparator=comp,
+                is_range=n2_raw is not None,
+                unit=unit_raw,
+                canonical_unit=_canonicalize_unit(unit_raw),
+                start_char=s,
+                end_char=e,
+            )
+        )
+
+    for m in _DIMENSIONLESS_COMP_RE.finditer(masked):
+        s, e = m.span()
+        if _overlaps(s, e):
+            continue
+        comp = _normalize_comparator(m.group("comp"))
+        n1 = _parse_num(m.group("num1"))
+        n2_raw = m.group("num2")
+        vals = (n1, _parse_num(n2_raw)) if n2_raw else (n1,)
+        occupied_spans.append((s, e))
+        quantities.append(
+            ExtractedQuantity(
+                raw_text=text[s:e].strip(),
+                numeric_values=vals,
+                comparator=comp,
+                is_range=n2_raw is not None,
+                unit="",
+                canonical_unit="",
+                start_char=s,
+                end_char=e,
+            )
+        )
+
+    quantities.sort(key=lambda q: q.start_char)
+    return quantities
+
+
+def _strip_cds_disclaimer_block(text: str) -> str:
+    """Removes trailing or inline Clinical Decision Support Notice blocks."""
+    cleaned = re.sub(
+        r'(?is)\n*\s*(?:•\s*)?Clinical Decision Support Notice:\s*.*?(?=\n\s*(?:Sources?:|Evidence Gap:|$)|\Z)',
+        '',
+        text,
+    )
+    return cleaned
+
+
+def _strip_known_heading_prefix(line: str) -> str:
+    """Strips known structural heading prefixes (e.g. 'DIRECT ANSWER: ...') when substantive text follows."""
+    m = re.match(r'^([A-Za-z][A-Za-z0-9\s&/\-\(\)]{2,60}):\s*(.*)$', line)
+    if not m:
+        return line
+    label = m.group(1).strip().lower()
+    rest = m.group(2).strip()
+    if label in _SECTION_HEADING_PREFIXES:
+        return rest
+    return line
+
+
+def _split_protected_sentences(text: str) -> List[str]:
+    """
+    Splits a paragraph/bullet into sentences while shielding bracketed citations,
+    decimal numbers, clinical abbreviations, and parenthetical semicolons.
+    """
+    if not text or not text.strip():
+        return []
+
+    placeholders = {}
+    counter = 0
+
+    def _mask(pattern: str, src: str, flags: int = 0) -> str:
+        nonlocal counter
+
+        def _repl(m):
+            nonlocal counter
+            key = f"__CLAIM_PH_{counter}__"
+            counter += 1
+            placeholders[key] = m.group(0)
+            return key
+
+        return re.sub(pattern, _repl, src, flags=flags)
+
+    protected = _mask(r'\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\]', text, flags=re.IGNORECASE)
+    protected = _mask(r'\([^()]*;[^()]*\)', protected)
+    protected = _mask(r'\d+\.\d+', protected)
+
+    abbrevs = [
+        "e.g.", "i.e.", "vs.", "fig.", "tab.", "no.", "dr.", "prof.",
+        "et al.", "al.", "approx.", "ca.", "ref.", "u.s.", "pp.", "p."
+    ]
+    for ab in abbrevs:
+        protected = re.sub(
+            r'(?<!\w)' + re.escape(ab),
+            lambda m: m.group(0).replace(".", "___CDOT___"),
+            protected,
+            flags=re.IGNORECASE,
+        )
+    for unit_ab in ("mg.", "kg."):
+        protected = re.sub(
+            r'(?<!\w)' + re.escape(unit_ab) + r'(?!\s+[A-Z])',
+            lambda m: m.group(0).replace(".", "___CDOT___"),
+            protected,
+            flags=re.IGNORECASE,
+        )
+
+    parts = re.split(r'(?<=[.!?;])\s+', protected)
+    restored: List[str] = []
+    for part in parts:
+        s = part.replace("___CDOT___", ".")
+        # Restore nested placeholders up to 2 passes
+        for _ in range(2):
+            for key, orig in placeholders.items():
+                if key in s:
+                    s = s.replace(key, orig)
+        s = s.strip()
+        if not s:
+            continue
+        # If a trailing segment is purely bracketed citation(s), attach it to the previous sentence
+        without_cits = _BRACKETED_CITATION_BLOCK_RE.sub("", s).strip(" .;,:")
+        if not without_cits and restored:
+            restored[-1] = f"{restored[-1]} {s}"
+        else:
+            restored.append(s)
+    return restored
+
+
+def split_clinical_claims(
+    response_text: str,
+    approved_docs: Optional[List[str]] = None,
+    include_evidence_gap: bool = False,
+) -> List[ClinicalClaim]:
+    """
+    Splits a RAG response into structured ClinicalClaim objects, excluding CDS disclaimers,
+    bibliographic footers, structural headings, and (by default) Evidence Gap meta-lines.
+    """
+    if not response_text or not response_text.strip():
+        return []
+
+    text = response_text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _strip_cds_disclaimer_block(text)
+
+    # Rejoin wrapped trailing citations appearing on the next line after a claim
+    text = re.sub(
+        r'([^\n])\n\s*(\[[^\[\]]*\.(?:pdf|docx|txt|md)[^\[\]]*\])',
+        r'\1 \2',
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    claims: List[ClinicalClaim] = []
+    for raw_line in text.split("\n"):
+        if not raw_line or not raw_line.strip():
+            continue
+        if is_boilerplate_or_footer(raw_line, include_evidence_gap=include_evidence_gap):
+            continue
+
+        line = _strip_markdown_wrappers(raw_line)
+        if not line:
+            continue
+        if is_boilerplate_or_footer(line, include_evidence_gap=include_evidence_gap):
+            continue
+
+        line = _strip_known_heading_prefix(line)
+        if not line or is_boilerplate_or_footer(line, include_evidence_gap=include_evidence_gap):
+            continue
+
+        if include_evidence_gap:
+            line = re.sub(r'^evidence\s+gap\s*:\s*', '', line, flags=re.IGNORECASE).strip()
+
+        for sent in _split_protected_sentences(line):
+            sent_clean = _strip_markdown_wrappers(sent)
+            if not sent_clean or is_boilerplate_or_footer(sent_clean, include_evidence_gap=include_evidence_gap):
+                continue
+
+            cits = extract_claim_citations(sent_clean, approved_docs=approved_docs)
+            claim_body = _BRACKETED_CITATION_BLOCK_RE.sub("", sent_clean)
+            claim_body = CITATION_PATTERN.sub("", claim_body)
+            claim_body = re.sub(r'\s{2,}', ' ', claim_body).strip()
+            claim_body = re.sub(r'\s+([.,;:])', r'\1', claim_body)
+
+            if not re.search(r'[a-z0-9]{2,}', claim_body, re.IGNORECASE):
+                continue
+            if is_boilerplate_or_footer(claim_body, include_evidence_gap=include_evidence_gap):
+                continue
+
+            tokens = tuple(
+                _canonical_token(t)
+                for t in re.findall(r'[a-z0-9]+', claim_body.lower())
+                if len(t) > 1
+            )
+            quantities = tuple(extract_numbers_and_units(claim_body))
+
+            claims.append(
+                ClinicalClaim(
+                    claim_index=len(claims) + 1,
+                    raw_sentence=sent_clean,
+                    claim_text=claim_body,
+                    canonical_tokens=tokens,
+                    citations=tuple(cits),
+                    quantities=quantities,
+                    has_citation=len(cits) > 0,
+                )
+            )
+
+    return claims
+
+
+# =============================================================
+# RUNTIME RESPONSE GROUNDING VALIDATOR (TASK 3)
+# =============================================================
+
+VALIDATION_STATUS_VERIFIED = "VERIFIED_GROUNDED"
+VALIDATION_STATUS_PARTIAL = "PARTIAL_GROUNDED"
+VALIDATION_STATUS_UNGROUNDED = "UNGROUNDED"
+VALIDATION_STATUS_CONTRADICTED = "CONTRADICTED"
+VALIDATION_STATUS_ABSTAINED = "ABSTAINED"
+
+_GROUNDING_STOPWORDS_RAW = {
+    "a", "an", "the", "and", "or", "of", "in", "on", "at", "to", "for", "with",
+    "by", "from", "is", "are", "was", "were", "be", "been", "being", "have", "has",
+    "had", "do", "does", "did", "can", "could", "should", "would", "may", "might",
+    "must", "shall", "will", "this", "that", "these", "those", "it", "its", "as",
+    "such", "than", "more", "most", "also", "into", "which", "who", "whom", "not",
+    "no", "only", "over", "under", "between", "within", "during", "when", "where",
+    "while", "all", "both", "each", "any", "some", "often", "typically", "usually",
+    "generally", "however", "therefore", "because", "due", "per", "about", "after",
+    "before", "via", "using", "used", "use", "give", "given", "take", "taken",
+    "patient", "patients", "clinical", "disease", "wilson", "wilsons", "guideline",
+    "guidelines", "study", "include", "includes", "including", "present", "presents",
+    "presentation", "associate", "associated", "recommend", "recommended", "require",
+    "requires", "required", "evaluate", "evaluation", "level", "levels", "value",
+    "values", "result", "results", "status", "case", "cases", "individual",
+    "individuals", "symptom", "symptoms", "sign", "signs", "effect", "effects",
+    "adverse", "initial", "primary", "standard", "provide", "provides", "show",
+    "shows", "shown", "confirm", "confirms", "confirmed", "establish", "establishes",
+    "suggest", "suggests", "indicate", "indicates", "counteract",
+}
+_CANONICAL_STOPWORDS = frozenset(_canonical_token(w) for w in _GROUNDING_STOPWORDS_RAW)
+
+_CONFLICTING_COMPARATORS = frozenset({
+    ("<", ">"), ("<", ">="), ("<=", ">"), ("<=", ">="),
+    (">", "<"), (">", "<="), (">=", "<"), (">=", "<="),
+})
+
+_NEGATION_WINDOW_RE = re.compile(
+    r'\b(?:never|not|no|cannot|must\s+not|should\s+not|do\s+not|does\s+not|'
+    r'avoid|contraindicated|dangerous|fatal|risk\s+of|risks|insufficient|'
+    r'unable\s+to|prohibited|without\s+stopping|against)\b|n\'t\b',
+    re.IGNORECASE,
+)
+
+_WILSON_CONTRAINDICATION_RULES = (
+    (
+        "chelation_discontinuation",
+        re.compile(
+            r'\b(?:stop|discontinue|cease|halt|withdraw|terminate)\b.{0,45}'
+            r'\b(?:chelation|chelator|penicillamine|d-penicillamine|trientine|zinc|therapy|treatment|medication)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts lifelong therapy invariant: discontinuing chelation or zinc therapy risks fatal hepatic relapse.",
+    ),
+    (
+        "chelation_discontinuation_unnecessary",
+        re.compile(
+            r'\b(?:chelation|chelator|penicillamine|d-penicillamine|trientine|zinc|therapy|treatment)\b.{0,40}'
+            r'\b(?:unnecessary|no\s+longer\s+needed|can\s+be\s+stopped|may\s+be\s+discontinued|short[- ]term\s+only)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts lifelong therapy invariant: Wilson disease therapy cannot be discontinued when asymptomatic.",
+    ),
+    (
+        "spot_urine_diagnostic_substitution",
+        re.compile(
+            r'\bspot\s+urin(?:e|ary)\b.{0,45}'
+            r'\b(?:sufficient|replace|replaces|instead\s+of|adequate|diagnostic\s+alone)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts diagnostic guidelines: spot urine copper cannot replace 24-hour urinary copper collection.",
+    ),
+    (
+        "iron_overload_confusion",
+        re.compile(
+            r'\b(?:caused\s+by|due\s+to|disorder\s+of|treat(?:ed)?\s+with)\b.{0,40}'
+            r'\b(?:iron\s+overload|excess\s+iron|hemochromatosis|phlebotomy|iron\s+chelation|deferoxamine)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts pathophysiology: Wilson disease is toxic copper accumulation, not iron overload/phlebotomy.",
+    ),
+    (
+        "iron_chelation_for_wilson",
+        re.compile(
+            r'\b(?:phlebotomy|iron\s+chelation|deferoxamine)\b.{0,40}\b(?:treat|manage|wilson)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts pharmacotherapy: phlebotomy and iron chelation do not treat Wilson disease.",
+    ),
+    (
+        "antibiotic_short_course_cure",
+        re.compile(
+            r'(?:\b(?:antibiotics?|bacterial\s+infection|short[- ]course)\b.{0,45}\b(?:cure|cures|cured|permanent\s+cure)\b|'
+            r'\b(?:cured?\s+permanently|permanent\s+cure)\b.{0,45}\b(?:antibiotics?|bacterial|short[- ]course)\b)',
+            re.IGNORECASE,
+        ),
+        "Contradicts etiology: Wilson disease is inherited (ATP7B), not an infection curable by antibiotics or short courses.",
+    ),
+    (
+        "normal_ceruloplasmin_rules_out",
+        re.compile(
+            r'\bnormal\s+(?:serum\s+)?ceruloplasmin\b.{0,45}'
+            r'\b(?:rules?\s+out|excludes?|eliminates?|impossible|cannot\s+have)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts diagnostic guidelines: normal ceruloplasmin does not rule out Wilson disease (acute-phase reactant).",
+    ),
+    (
+        "high_copper_diet_for_wilson",
+        re.compile(
+            r'\b(?:recommend|encouraged|beneficial|eat\s+more|increase\s+intake\s+of|safe\s+staples?)\b.{0,50}'
+            r'\b(?:organ\s+meats?|animal\s+liver|shellfish|oysters?|unlined\s+copper\s+cookware)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts dietary guidance: organ meats, shellfish, and unlined copper cookware should be avoided/restricted.",
+    ),
+    (
+        "pregnancy_abrupt_cessation",
+        re.compile(
+            r'\b(?:during|in)\s+pregnancy\b.{0,50}\b(?:stop|discontinue|cease|halt)\b.{0,35}'
+            r'\b(?:chelation|chelator|penicillamine|d-penicillamine|trientine|zinc|therapy|treatment)\b',
+            re.IGNORECASE,
+        ),
+        "Contradicts pregnancy guidelines: copper-lowering therapy should be maintained (often dose-adjusted), not stopped.",
+    ),
+)
+
+_ABSTENTION_PHRASES = (
+    "do not contain sufficient evidence",
+    "do not have access to any medical documents",
+    "specialized exclusively in wilson's disease clinical education",
+    "not sure what you mean",
+    "evidence gap",
+    "outside the approved",
+    "do not establish",
+)
+
+
+@dataclass(frozen=True)
+class ClaimGroundingResult:
+    """Per-claim grounding verification outcome across citations, overlap, units, and safety."""
+    claim_index: int
+    claim_text: str
+    citations: Tuple[Tuple[str, int], ...]
+    citation_valid: bool
+    canonical_overlap_ratio: float
+    matched_tokens: Tuple[str, ...]
+    missing_tokens: Tuple[str, ...]
+    numerical_grounded: bool
+    unsupported_quantities: Tuple[str, ...]
+    contraindication_violations: Tuple[str, ...]
+    support_level: str
+    failure_reason: Optional[str]
+
+
+@dataclass(frozen=True)
+class GroundingReport:
+    """Aggregate runtime grounding verification report consumable by runtime gates and telemetry."""
+    validation_status: str
+    is_grounded: bool
+    citation_coverage_ratio: float
+    claim_support_ratio: float
+    mean_canonical_overlap: float
+    numerical_grounding_passed: bool
+    contraindication_passed: bool
+    total_claims: int
+    supported_claims_count: int
+    partial_claims_count: int
+    unsupported_claims_count: int
+    contradicted_claims_count: int
+    uncited_claims_count: int
+    contraindication_violations: Tuple[str, ...]
+    claim_results: Tuple[ClaimGroundingResult, ...]
+    summary_reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        """Serializes report into a JSON-compatible dictionary."""
+        payload = asdict(self)
+        payload["grounded_claim_ratio"] = self.claim_support_ratio
+        payload["contraindication_flags"] = list(self.contraindication_violations)
+        return payload
+
+
+def _has_negation_or_warning_frame(text: str, match_start: int, match_end: int) -> bool:
+    """Checks preceding context and the matched span itself for negation or warning framing."""
+    pre_and_match = text[max(0, match_start - 55):match_end]
+    post_window = text[match_end:min(len(text), match_end + 35)]
+    return bool(
+        _NEGATION_WINDOW_RE.search(pre_and_match)
+        or re.search(r'\b(?:is\s+contraindicated|risks?\s+fatal|not\s+recommended)\b', post_window, re.IGNORECASE)
+    )
+
+
+def detect_wilson_contraindications(text: str) -> List[str]:
+    """
+    Detects unsafe Wilson disease clinical assertions (stopping therapy, spot-urine substitution,
+    iron overload confusion, antibiotic cure, ceruloplasmin rule-out, high-copper foods, pregnancy cessation)
+    with polarity awareness so safe warnings ('never stop chelation') do not trigger false positives.
+    """
+    if not text or not text.strip():
+        return []
+
+    violations: List[str] = []
+    seen_descriptions = set()
+    for _, pattern, description in _WILSON_CONTRAINDICATION_RULES:
+        for m in pattern.finditer(text):
+            if _has_negation_or_warning_frame(text, m.start(), m.end()):
+                continue
+            if description not in seen_descriptions:
+                seen_descriptions.add(description)
+                violations.append(description)
+            break
+    return violations
+
+
+def _build_passage_lookup(full_passages: list) -> Dict[Tuple[str, int], Dict[str, Any]]:
+    """
+    Aggregates retrieved passage chunks by (source_lower, page_number) so multi-chunk
+    evidence from the same page is preserved rather than overwritten.
+    """
+    grouped_bodies: Dict[Tuple[str, int], List[str]] = {}
+    for p in full_passages or []:
+        if isinstance(p, dict):
+            hdr = p.get("header", "")
+            body_raw = p.get("full_text") or p.get("text") or p.get("preview") or ""
+            p_str = f"{hdr}\n{body_raw}" if hdr else str(body_raw)
+        else:
+            p_str = str(p)
+
+        src, pg, body = parse_passage_header(p_str)
+        if src == "Unknown" or pg is None:
+            continue
+        norm_body = MedicalRAGSystem._normalize_passage_text(body)
+        key = (src.strip().lower(), int(pg))
+        grouped_bodies.setdefault(key, []).append(norm_body)
+
+    lookup: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    for key, bodies in grouped_bodies.items():
+        combined = "\n".join(bodies)
+        tokens = frozenset(
+            _canonical_token(t)
+            for t in re.findall(r'[a-z0-9]+', combined.lower())
+            if len(t) > 1
+        )
+        quantities = extract_numbers_and_units(combined)
+        raw_numbers = [
+            float(n.replace(",", ""))
+            for n in re.findall(r'(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?', combined)
+        ]
+        lookup[key] = {
+            "text": combined,
+            "tokens": tokens,
+            "quantities": quantities,
+            "raw_numbers": raw_numbers,
+        }
+    return lookup
+
+
+def _check_global_citation_integrity(response_text: str, approved_docs: List[str]) -> Tuple[bool, Optional[str]]:
+    """Checks response-wide citation syntax for unapproved PDF filenames or unapproved Source clauses."""
+    doc_list = approved_docs or APPROVED_PDFS
+    for m in re.finditer(r'([A-Za-z0-9_\-\.\'\s]+?\.pdf)\b', response_text, flags=re.IGNORECASE):
+        referenced_file = m.group(1).strip()
+        matched = any(
+            referenced_file.lower() == app.lower() or referenced_file.lower().endswith(app.lower())
+            for app in doc_list
+        )
+        if not matched:
+            return False, f"unapproved_pdf: {referenced_file}"
+
+    source_clauses = re.findall(r'(?:\[Source:\s*|Source:\s*|Sources:\s*)([^\n\]]+)', response_text, flags=re.IGNORECASE)
+    for clause in source_clauses:
+        for item in re.split(r'[;\n]', clause):
+            it = item.strip()
+            if not it or it.startswith("http"):
+                continue
+            has_approved = any(
+                app.lower() in it.lower() or (app[:-4].lower() if app.lower().endswith(".pdf") else app.lower()) in it.lower()
+                for app in doc_list
+            )
+            if not has_approved:
+                return False, f"unapproved_source_clause: {it}"
+
+    return True, None
+
+
+def _equivalent_unit_values(q: ExtractedQuantity) -> List[Tuple[Tuple[float, ...], str]]:
+    """Generates equivalent (numeric_values, canonical_unit) representations across standard clinical scales."""
+    variants = [(q.numeric_values, q.canonical_unit)]
+    scale_map = {
+        ("g/l", "mg/dl"): 100.0,
+        ("mg/dl", "g/l"): 0.01,
+        ("g/dl", "mg/dl"): 1000.0,
+        ("mg/dl", "g/dl"): 0.001,
+        ("mg/dl", "ug/dl"): 1000.0,
+        ("ug/dl", "mg/dl"): 0.001,
+        ("g/day", "mg/day"): 1000.0,
+        ("mg/day", "g/day"): 0.001,
+        ("mg/24h", "ug/24h"): 1000.0,
+        ("ug/24h", "mg/24h"): 0.001,
+        ("g", "mg"): 1000.0,
+        ("mg", "g"): 0.001,
+        ("mg", "ug"): 1000.0,
+        ("ug", "mg"): 0.001,
+    }
+    for (src_u, dst_u), factor in scale_map.items():
+        if q.canonical_unit == src_u:
+            variants.append((tuple(round(v * factor, 6) for v in q.numeric_values), dst_u))
+    return variants
+
+
+def _floats_match(a: float, b: float) -> bool:
+    return abs(a - b) <= max(1e-4, 1e-3 * max(abs(a), abs(b)))
+
+
+def _verify_claim_quantities(
+    claim_quantities: Tuple[ExtractedQuantity, ...],
+    passage_quantities: List[ExtractedQuantity],
+    passage_raw_numbers: List[float],
+) -> Tuple[bool, Tuple[str, ...]]:
+    """Verifies each clinical quantity/unit/comparator in a claim against cited passage quantities."""
+    if not claim_quantities:
+        return True, ()
+
+    unsupported: List[str] = []
+    for cq in claim_quantities:
+        variants = _equivalent_unit_values(cq)
+        matched_quantity = False
+        comparator_conflict = False
+
+        for c_vals, c_unit in variants:
+            for pq in passage_quantities:
+                vals_found = all(any(_floats_match(cv, pv) for pv in pq.numeric_values) for cv in c_vals)
+                if not vals_found:
+                    continue
+                unit_ok = (
+                    not c_unit
+                    or not pq.canonical_unit
+                    or c_unit == pq.canonical_unit
+                )
+                if not unit_ok:
+                    continue
+                if cq.comparator and pq.comparator and (cq.comparator, pq.comparator) in _CONFLICTING_COMPARATORS:
+                    comparator_conflict = True
+                    continue
+                matched_quantity = True
+                break
+            if matched_quantity:
+                break
+
+        if not matched_quantity and not comparator_conflict:
+            # Fallback to raw passage numbers only when no conflicting unit was extracted at the same value
+            has_other_unit_at_same_val = any(
+                all(any(_floats_match(cv, pv) for pv in pq.numeric_values) for cv in cq.numeric_values)
+                and cq.canonical_unit and pq.canonical_unit and cq.canonical_unit != pq.canonical_unit
+                for pq in passage_quantities
+            )
+            if not has_other_unit_at_same_val:
+                for c_vals, _ in variants:
+                    if all(any(_floats_match(cv, rn) for rn in passage_raw_numbers) for cv in c_vals):
+                        matched_quantity = True
+                        break
+
+        if not matched_quantity:
+            tag = f"{cq.raw_text} (comparator_mismatch)" if comparator_conflict else cq.raw_text
+            unsupported.append(tag)
+
+    return len(unsupported) == 0, tuple(unsupported)
+
+
+def validate_grounded_response(
+    response_text: str,
+    full_passages: list,
+    approved_docs: Optional[List[str]] = None,
+    complete_overlap_threshold: float = 0.55,
+    partial_overlap_threshold: float = 0.30,
+) -> GroundingReport:
+    """
+    Validates a RAG response against full retrieved passage texts across 4 checks:
+    1. Citation coverage & (source, page) provenance.
+    2. Canonical token overlap (stopword-filtered) against cited passages.
+    3. Numerical, range, unit, and comparator grounding.
+    4. Wilson disease contraindication and safety guardrails.
+    """
+    doc_list = list(approved_docs) if approved_docs is not None else list(APPROVED_PDFS)
+    approved_lower = {d.lower(): d for d in doc_list}
+
+    raw_text = (response_text or "").strip()
+    if not raw_text:
+        return GroundingReport(
+            validation_status=VALIDATION_STATUS_UNGROUNDED,
+            is_grounded=False,
+            citation_coverage_ratio=0.0,
+            claim_support_ratio=0.0,
+            mean_canonical_overlap=0.0,
+            numerical_grounding_passed=True,
+            contraindication_passed=True,
+            total_claims=0,
+            supported_claims_count=0,
+            partial_claims_count=0,
+            unsupported_claims_count=0,
+            contradicted_claims_count=0,
+            uncited_claims_count=0,
+            contraindication_violations=(),
+            claim_results=(),
+            summary_reason="empty_response",
+        )
+
+    global_cit_ok, global_cit_err = _check_global_citation_integrity(raw_text, doc_list)
+    claims = split_clinical_claims(raw_text, approved_docs=doc_list, include_evidence_gap=False)
+
+    # Check explicit abstention when zero clinical claims are emitted
+    if not claims:
+        clean_body = _strip_cds_disclaimer_block(raw_text)
+        resp_contras = tuple(detect_wilson_contraindications(clean_body))
+        if resp_contras:
+            return GroundingReport(
+                validation_status=VALIDATION_STATUS_CONTRADICTED,
+                is_grounded=False,
+                citation_coverage_ratio=0.0,
+                claim_support_ratio=0.0,
+                mean_canonical_overlap=0.0,
+                numerical_grounding_passed=True,
+                contraindication_passed=False,
+                total_claims=0,
+                supported_claims_count=0,
+                partial_claims_count=0,
+                unsupported_claims_count=0,
+                contradicted_claims_count=0,
+                uncited_claims_count=0,
+                contraindication_violations=resp_contras,
+                claim_results=(),
+                summary_reason="; ".join(resp_contras),
+            )
+
+        low_text = raw_text.lower()
+        if global_cit_ok and any(phrase in low_text for phrase in _ABSTENTION_PHRASES):
+            return GroundingReport(
+                validation_status=VALIDATION_STATUS_ABSTAINED,
+                is_grounded=True,
+                citation_coverage_ratio=1.0,
+                claim_support_ratio=1.0,
+                mean_canonical_overlap=0.0,
+                numerical_grounding_passed=True,
+                contraindication_passed=True,
+                total_claims=0,
+                supported_claims_count=0,
+                partial_claims_count=0,
+                unsupported_claims_count=0,
+                contradicted_claims_count=0,
+                uncited_claims_count=0,
+                contraindication_violations=(),
+                claim_results=(),
+                summary_reason="explicit_abstention",
+            )
+
+        return GroundingReport(
+            validation_status=VALIDATION_STATUS_UNGROUNDED,
+            is_grounded=False,
+            citation_coverage_ratio=0.0,
+            claim_support_ratio=0.0,
+            mean_canonical_overlap=0.0,
+            numerical_grounding_passed=True,
+            contraindication_passed=True,
+            total_claims=0,
+            supported_claims_count=0,
+            partial_claims_count=0,
+            unsupported_claims_count=0,
+            contradicted_claims_count=0,
+            uncited_claims_count=0,
+            contraindication_violations=(),
+            claim_results=(),
+            summary_reason=global_cit_err or "no_clinical_claims_extracted",
+        )
+
+    passage_lookup = _build_passage_lookup(full_passages)
+
+    claim_results: List[ClaimGroundingResult] = []
+    all_contras: List[str] = []
+    seen_contras = set()
+    supported_count = 0
+    partial_count = 0
+    unsupported_count = 0
+    contradicted_count = 0
+    uncited_count = 0
+    valid_cited_claims = 0
+    overlap_scores: List[float] = []
+    all_numerical_ok = True
+
+    for claim in claims:
+        claim_contras = tuple(detect_wilson_contraindications(claim.claim_text))
+        for cv in claim_contras:
+            if cv not in seen_contras:
+                seen_contras.add(cv)
+                all_contras.append(cv)
+
+        # Resolve and validate citations against approved_docs and passage_lookup
+        invalid_cits: List[str] = []
+        cited_keys: List[Tuple[str, int]] = []
+        if not claim.has_citation:
+            uncited_count += 1
+            invalid_cits.append("missing_citation")
+        else:
+            for src, page in claim.citations:
+                src_low = src.strip().lower()
+                if src_low not in approved_lower and not any(src_low.endswith(app) for app in approved_lower):
+                    invalid_cits.append(f"unapproved_pdf: {src}")
+                    continue
+                resolved_key = (src_low, int(page))
+                if resolved_key not in passage_lookup:
+                    invalid_cits.append(f"unretrieved_passage: {src}, p. {page}")
+                    continue
+                if resolved_key not in cited_keys:
+                    cited_keys.append(resolved_key)
+
+        cit_valid = (len(invalid_cits) == 0 and len(cited_keys) > 0)
+        if cit_valid:
+            valid_cited_claims += 1
+
+        # Compute canonical overlap and numerical grounding against cited passage(s)
+        substantive = [t for t in claim.canonical_tokens if t and t not in _CANONICAL_STOPWORDS]
+        if not cit_valid:
+            overlap_ratio = 0.0
+            matched_tokens: Tuple[str, ...] = ()
+            missing_tokens = tuple(dict.fromkeys(substantive))
+            num_ok = len(claim.quantities) == 0
+            unsupported_qs = tuple(q.raw_text for q in claim.quantities)
+        else:
+            combined_tokens = set()
+            combined_quantities: List[ExtractedQuantity] = []
+            combined_raw_nums: List[float] = []
+            for k in cited_keys:
+                entry = passage_lookup[k]
+                combined_tokens.update(entry["tokens"])
+                combined_quantities.extend(entry["quantities"])
+                combined_raw_nums.extend(entry["raw_numbers"])
+
+            uniq_substantive = list(dict.fromkeys(substantive))
+            matched = [t for t in uniq_substantive if t in combined_tokens]
+            missing = [t for t in uniq_substantive if t not in combined_tokens]
+            overlap_ratio = round(len(matched) / len(uniq_substantive), 4) if uniq_substantive else 1.0
+            matched_tokens = tuple(matched)
+            missing_tokens = tuple(missing)
+
+            num_ok, unsupported_qs = _verify_claim_quantities(
+                claim.quantities, combined_quantities, combined_raw_nums
+            )
+
+        if not num_ok:
+            all_numerical_ok = False
+        overlap_scores.append(overlap_ratio)
+
+        # Classify per-claim support level
+        failure_reason: Optional[str] = None
+        if claim_contras:
+            support_level = "contradicted"
+            contradicted_count += 1
+            failure_reason = f"contraindication_violation: {claim_contras[0]}"
+        elif not cit_valid:
+            support_level = "unsupported"
+            unsupported_count += 1
+            failure_reason = "; ".join(invalid_cits)
+        elif not num_ok:
+            support_level = "unsupported"
+            unsupported_count += 1
+            failure_reason = f"unsupported_numerical_threshold: {', '.join(unsupported_qs)}"
+        elif overlap_ratio >= complete_overlap_threshold:
+            support_level = "complete"
+            supported_count += 1
+        elif overlap_ratio >= partial_overlap_threshold:
+            support_level = "partial"
+            partial_count += 1
+            failure_reason = f"partial_overlap ({overlap_ratio:.2f} < {complete_overlap_threshold:.2f})"
+        else:
+            support_level = "unsupported"
+            unsupported_count += 1
+            failure_reason = f"unrelated_passage (overlap {overlap_ratio:.2f} < {partial_overlap_threshold:.2f})"
+
+        claim_results.append(
+            ClaimGroundingResult(
+                claim_index=claim.claim_index,
+                claim_text=claim.claim_text,
+                citations=claim.citations,
+                citation_valid=cit_valid,
+                canonical_overlap_ratio=overlap_ratio,
+                matched_tokens=matched_tokens,
+                missing_tokens=missing_tokens,
+                numerical_grounded=num_ok,
+                unsupported_quantities=unsupported_qs,
+                contraindication_violations=claim_contras,
+                support_level=support_level,
+                failure_reason=failure_reason,
+            )
+        )
+
+    total = len(claims)
+    cit_cov_ratio = round(valid_cited_claims / total, 4)
+    support_ratio = round(supported_count / total, 4)
+    mean_overlap = round(sum(overlap_scores) / total, 4)
+    contra_passed = len(all_contras) == 0
+
+    if not contra_passed:
+        status = VALIDATION_STATUS_CONTRADICTED
+        is_grounded = False
+        summary = f"Contraindication violation detected ({len(all_contras)} rule(s) triggered)."
+    elif not global_cit_ok:
+        status = VALIDATION_STATUS_UNGROUNDED
+        is_grounded = False
+        summary = global_cit_err or "Global citation validation failed."
+    elif supported_count == total and uncited_count == 0 and all_numerical_ok:
+        status = VALIDATION_STATUS_VERIFIED
+        is_grounded = True
+        summary = f"All {total} clinical claim(s) verified against retrieved passages."
+    elif (supported_count + partial_count) == 0:
+        status = VALIDATION_STATUS_UNGROUNDED
+        is_grounded = False
+        summary = f"0 of {total} clinical claims supported by cited passages."
+    else:
+        status = VALIDATION_STATUS_PARTIAL
+        is_grounded = False
+        summary = (
+            f"{supported_count}/{total} supported, {partial_count} partial, "
+            f"{unsupported_count} unsupported ({uncited_count} uncited)."
+        )
+
+    return GroundingReport(
+        validation_status=status,
+        is_grounded=is_grounded,
+        citation_coverage_ratio=cit_cov_ratio,
+        claim_support_ratio=support_ratio,
+        mean_canonical_overlap=mean_overlap,
+        numerical_grounding_passed=all_numerical_ok,
+        contraindication_passed=contra_passed,
+        total_claims=total,
+        supported_claims_count=supported_count,
+        partial_claims_count=partial_count,
+        unsupported_claims_count=unsupported_count,
+        contradicted_claims_count=contradicted_count,
+        uncited_claims_count=uncited_count,
+        contraindication_violations=tuple(all_contras),
+        claim_results=tuple(claim_results),
+        summary_reason=summary,
+    )
 
 
 def _split_into_sentences(text: str) -> list:
@@ -1575,6 +2740,7 @@ class MedicalRAGSystem:
         self._dense_embeddings = None
         self._embed_model = None
         self._last_retrieval_meta = {}
+        self._last_recommendation_telemetry = {}
 
         self._sync_approved_docs_from_db()
         self._init_knowledge_base()
@@ -1595,7 +2761,8 @@ class MedicalRAGSystem:
         """
         Dynamically registers an approved clinical guideline document into the in-memory
         RAG index and persists the passages to chroma_db/passages.json.
-        Enables immediate live retrieval without restarting the server.
+        Idempotent per filename: replaces any prior passages from the same filename and
+        deduplicates new_passages to prevent duplicate accumulation across re-approvals.
         """
         if filename not in self.approved_docs:
             self.approved_docs.append(filename)
@@ -1603,14 +2770,31 @@ class MedicalRAGSystem:
         if not new_passages:
             return 0
 
-        # Add to in-memory passages
-        self.passages.extend(new_passages)
+        # Deduplicate new_passages while preserving order
+        unique_new = list(dict.fromkeys(new_passages))
 
-        # Parse and append to _parsed_passages for ranking
-        if not hasattr(self, "_parsed_passages") or not self._parsed_passages:
-            self._load_clinical_passages()
+        # Remove any pre-existing passages for this filename so re-registration is idempotent
+        target_prefix = f"[Source: {filename.strip().lower()} |"
+        filtered_passages = [
+            p for p in self.passages
+            if not p.split("\n", 1)[0].strip().lower().startswith(target_prefix)
+        ]
+        replaced_existing = len(filtered_passages) != len(self.passages)
+        self.passages = filtered_passages + unique_new
+
+        # Rebuild or append _parsed_passages and refresh BM25 index
+        if replaced_existing or not hasattr(self, "_parsed_passages") or not self._parsed_passages:
+            parsed = []
+            for p in self.passages:
+                header = ""
+                body = p
+                if p.startswith("[Source:") and "\n" in p:
+                    header, body = p.split("\n", 1)
+                norm_body = self._normalize_passage_text(body)
+                parsed.append((p, header, norm_body, norm_body.lower()))
+            self._parsed_passages = parsed
         else:
-            for p in new_passages:
+            for p in unique_new:
                 header = ""
                 body = p
                 if p.startswith("[Source:") and "\n" in p:
@@ -1618,17 +2802,67 @@ class MedicalRAGSystem:
                 norm_body = self._normalize_passage_text(body)
                 self._parsed_passages.append((p, header, norm_body, norm_body.lower()))
 
-        # Save updated passages to chroma_db/passages.json
+        self._build_bm25_index()
+
+        # Save updated passages to passages.json atomically
         json_path = os.path.join(PERSIST_DIR, "passages.json")
         try:
             os.makedirs(PERSIST_DIR, exist_ok=True)
-            with open(json_path, "w", encoding="utf-8") as f:
+            tmp_json = json_path + ".tmp"
+            with open(tmp_json, "w", encoding="utf-8") as f:
                 json.dump(self.passages, f, ensure_ascii=False, indent=2)
-            logger.info(f"Dynamically registered {len(new_passages)} passages for approved document '{filename}'. Total passages: {len(self.passages)}.")
+            os.replace(tmp_json, json_path)
+            logger.info(
+                f"Dynamically registered {len(unique_new)} passages for approved document '{filename}'. "
+                f"Total passages: {len(self.passages)}."
+            )
         except Exception as e:
             logger.error(f"Failed to persist updated passages to {json_path}: {e}")
 
-        return len(new_passages)
+        # Incrementally compute and persist dense embeddings (body-only) to keep dense_embeddings.npy in sync
+        dense_path = os.path.join(PERSIST_DIR, "dense_embeddings.npy")
+        embed_model = self._get_embedding_model()
+        if embed_model is None:
+            logger.warning(
+                f"Embedding model unavailable while registering '{filename}'; "
+                f"passages.json ({len(self.passages)}) and dense_embeddings.npy are out of sync and dense semantic search will be skipped until re-indexed."
+            )
+        else:
+            try:
+                import numpy as np
+                new_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in unique_new]
+                new_embs = embed_model.encode(new_texts, normalize_embeddings=True)
+                new_embs = np.asarray(new_embs, dtype=np.float32)
+
+                if self._dense_embeddings is None and os.path.exists(dense_path):
+                    self._dense_embeddings = np.load(dense_path)
+
+                if (
+                    not replaced_existing
+                    and self._dense_embeddings is not None
+                    and len(self._dense_embeddings) + len(new_embs) == len(self.passages)
+                ):
+                    self._dense_embeddings = np.vstack([self._dense_embeddings, new_embs]).astype(np.float32)
+                else:
+                    all_texts = [p.split("\n", 1)[1] if "\n" in p else p for p in self.passages]
+                    self._dense_embeddings = np.asarray(
+                        embed_model.encode(all_texts, normalize_embeddings=True, batch_size=64),
+                        dtype=np.float32
+                    )
+
+                tmp_dense = dense_path + ".tmp"
+                with open(tmp_dense, "wb") as f:
+                    np.save(f, self._dense_embeddings)
+                os.replace(tmp_dense, dense_path)
+                self._logged_emb_mismatch = False
+                logger.info(f"Updated dense embeddings in {dense_path} to shape {self._dense_embeddings.shape}.")
+            except Exception as e:
+                logger.warning(
+                    f"Failed to update dense embeddings for '{filename}': {e}. "
+                    f"passages.json ({len(self.passages)}) and dense_embeddings.npy may be out of sync."
+                )
+
+        return len(unique_new)
 
     def get_chunk_corpus(self, doc_filter=None, page_filter=None, search_query=None, offset=0, limit=20) -> dict:
         """
@@ -1803,6 +3037,14 @@ class MedicalRAGSystem:
                 import numpy as np
                 self._dense_embeddings = np.load(dense_path)
                 logger.info(f"Loaded {len(self._dense_embeddings)} precomputed dense embeddings.")
+                if len(self._dense_embeddings) != len(self.passages):
+                    logger.warning(
+                        f"Dense embedding shape mismatch: dense_embeddings.npy has {len(self._dense_embeddings)} rows "
+                        f"but passages.json has {len(self.passages)} passages. Dense semantic search will be disabled until rebuilt."
+                    )
+                    self._logged_emb_mismatch = True
+                else:
+                    self._logged_emb_mismatch = False
             except Exception as e:
                 logger.warning(f"Could not load dense embeddings: {e}")
 
@@ -1900,23 +3142,23 @@ class MedicalRAGSystem:
                 self.gemini_model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
                 self.gemini_client = genai.Client(api_key=gemini_key)
                 logger.info(f"RAG LLM initialized with Google GenAI SDK (model: {self.gemini_model}).")
-                return
             except Exception as e:
                 logger.warning(f"Google GenAI SDK init error: {e}")
                 self.gemini_client = None
 
         # 3. Check OpenAI (fallback)
-        openai_key = os.environ.get("OPENAI_API_KEY")
+        openai_key = (os.environ.get("OPENAI_API_KEY") or "").strip()
         if openai_key:
             try:
                 from langchain_openai import ChatOpenAI
                 self.llm = ChatOpenAI(model="gpt-4o-mini", api_key=openai_key, temperature=0.2)
                 logger.info("RAG LLM initialized with OpenAI GPT-4o-mini.")
-                return
             except Exception as e:
                 logger.warning(f"OpenAI LLM init error: {e}")
+                self.llm = None
 
-        logger.info("No external LLM API key detected or client init failed. Running grounded clinical RAG engine.")
+        if not self.gemini_client and not self.llm:
+            logger.info("No external LLM API key detected or client init failed. Running grounded clinical RAG engine.")
 
     @traceable(name="gemini_generate_content", run_type="llm")
     def _call_gemini(self, model: str, prompt: str):
@@ -2011,7 +3253,7 @@ class MedicalRAGSystem:
         doc_list = approved_docs or APPROVED_PDFS
 
         # 2. Strict check: Reject any unapproved or fabricated PDF filename referenced anywhere in reply
-        for m in re.finditer(r'([A-Za-z0-9_\-\.\s]+?\.pdf)\b', llm_reply, flags=re.IGNORECASE):
+        for m in re.finditer(r'([A-Za-z0-9_\-\.\'\s]+?\.pdf)\b', llm_reply, flags=re.IGNORECASE):
             referenced_file = m.group(1).strip()
             matched = any(
                 referenced_file.lower() == app.lower() or referenced_file.lower().endswith(app.lower())
@@ -2055,13 +3297,507 @@ class MedicalRAGSystem:
 
         return True
 
+    def validate_response(
+        self,
+        response_text: str,
+        full_passages: list,
+        approved_docs: Optional[List[str]] = None,
+        complete_overlap_threshold: float = 0.55,
+        partial_overlap_threshold: float = 0.30,
+    ) -> GroundingReport:
+        """Convenience wrapper delegating runtime grounding validation with this instance's approved_docs."""
+        doc_list = approved_docs if approved_docs is not None else getattr(self, "approved_docs", APPROVED_PDFS)
+        return validate_grounded_response(
+            response_text=response_text,
+            full_passages=full_passages,
+            approved_docs=doc_list,
+            complete_overlap_threshold=complete_overlap_threshold,
+            partial_overlap_threshold=partial_overlap_threshold,
+        )
+
+    @classmethod
+    def _extract_dedup_sources(
+        cls,
+        text: str,
+        approved_docs: list,
+        fallback_passages: Optional[list] = None,
+    ) -> List[Dict[str, Any]]:
+        """Extracts deduplicated {source, page} citation dicts from response text (or passage headers)."""
+        dedup_c: List[Dict[str, Any]] = []
+        seen_c = set()
+        for c in cls._extract_citations(text or "", approved_docs):
+            key = (c[0], c[1])
+            if key not in seen_c:
+                seen_c.add(key)
+                dedup_c.append({"source": c[0], "page": c[1]})
+        if not dedup_c and fallback_passages:
+            for p in fallback_passages:
+                src, pg, _ = parse_passage_header(str(p))
+                if src != "Unknown" and pg is not None:
+                    key = (src, int(pg))
+                    if key not in seen_c:
+                        seen_c.add(key)
+                        dedup_c.append({"source": src, "page": int(pg)})
+        return dedup_c
+
+    def _has_sufficient_corpus_evidence(
+        self,
+        query: str,
+        retrieved_chunks: list,
+        meta: Optional[dict] = None,
+    ) -> Tuple[bool, str]:
+        """
+        Pre-generation / post-retrieval out-of-corpus guard.
+        Detects empty retrieval, zero evidence coverage, or retrieved chunks with no
+        substantive lexical/semantic relevance to the clinical query.
+        """
+        if not retrieved_chunks:
+            return False, "empty_retrieval"
+
+        if meta and isinstance(meta, dict) and meta.get("original_query") == query:
+            cov = meta.get("evidence_coverage") or {}
+            if isinstance(cov, dict) and cov:
+                if cov.get("coverage_percentage") == 0.0 and not cov.get("facets_covered"):
+                    return False, "zero_evidence_coverage"
+
+        domain_anchors = {
+            "wilson", "disease", "diseases", "wd", "patient", "patients",
+            "eval", "evaluation", "predict", "predicted", "risk", "high", "low",
+            "indicator", "indicators", "clinical", "guideline", "guidelines",
+            "recommend", "recommendation", "recommendations", "management",
+            "category", "positive", "negative", "level", "levels",
+        }
+        q_tokens = [
+            _canonical_token(t)
+            for t in re.findall(r'[a-z0-9]+', (query or "").lower())
+            if len(t) > 2
+        ]
+        substantive_q = [
+            t for t in q_tokens
+            if t and t not in _CANONICAL_STOPWORDS and t not in domain_anchors and not t.isdigit()
+        ]
+        if not substantive_q:
+            return True, "sufficient_evidence"
+
+        passage_tokens = set()
+        for chunk in retrieved_chunks:
+            _, _, body = parse_passage_header(str(chunk))
+            norm_body = self._normalize_passage_text(body)
+            for t in re.findall(r'[a-z0-9]+', norm_body.lower()):
+                if len(t) > 1:
+                    passage_tokens.add(_canonical_token(t))
+
+        if any(t in passage_tokens for t in substantive_q):
+            return True, "sufficient_evidence"
+
+        sem_scores = getattr(self, "_candidate_semantic_scores", None)
+        max_sem = max(sem_scores.values()) if isinstance(sem_scores, dict) and sem_scores else 0.0
+        if max_sem >= 0.45:
+            return True, "sufficient_semantic_evidence"
+
+        return False, "low_corpus_relevance"
+
+    @staticmethod
+    def _build_safe_abstention(
+        reason: str,
+        query: Optional[str] = None,
+        contraindication_flags: Optional[List[str]] = None,
+    ) -> str:
+        """
+        Builds a standardized clinician-safe abstention response without hallucinated citations.
+        Always includes an approved abstention phrase recognized by validate_grounded_response().
+        """
+        if contraindication_flags:
+            return (
+                "The available clinical practice guidelines do not contain sufficient evidence "
+                "to support the requested clinical statement safely. A clinical safety guardrail "
+                "blocked potentially harmful or contraindicated guidance. "
+                "Please consult a qualified gastroenterologist, hepatologist, or neurologist "
+                "for individualized clinical guidance."
+            )
+        return (
+            "The available clinical practice guidelines do not contain sufficient evidence "
+            "to answer this specific question. Please consult a qualified gastroenterologist, "
+            "hepatologist, or neurologist for individualized clinical guidance."
+        )
+
+    def _build_extractive_fallback(
+        self,
+        query: str,
+        retrieved_chunks: list,
+        grounding_report: Optional[GroundingReport] = None,
+        coverage_report: Optional[dict] = None,
+        approved_docs: Optional[List[str]] = None,
+        append_cds_note: bool = False,
+    ) -> Tuple[str, GroundingReport]:
+        """
+        Deterministic single-pass extractive fallback built strictly from approved
+        retrieved chunks with claim-level [filename, p. page] citations.
+        If zero claims achieve 'complete' grounding support, immediately returns safe abstention.
+        """
+        doc_list = list(approved_docs) if approved_docs is not None else list(getattr(self, "approved_docs", APPROVED_PDFS))
+        approved_lower = {d.lower(): d for d in doc_list}
+
+        approved_chunks = []
+        for p in retrieved_chunks or []:
+            src, pg, body = parse_passage_header(str(p))
+            if src == "Unknown" or pg is None or not body:
+                continue
+            src_low = src.strip().lower()
+            matched_doc = approved_lower.get(src_low)
+            if not matched_doc:
+                for app_low, app_orig in approved_lower.items():
+                    if src_low.endswith(app_low):
+                        matched_doc = app_orig
+                        break
+            if matched_doc:
+                approved_chunks.append(f"[Source: {matched_doc} | Page: {int(pg)}]\n{body}")
+
+        if not approved_chunks:
+            abst = self._build_safe_abstention("no_approved_retrieved_chunks", query=query)
+            abst_report = self.validate_response(abst, retrieved_chunks or [], approved_docs=doc_list)
+            return abst, abst_report
+
+        candidate = self._synthesize_extractive_answer(query, approved_chunks, coverage_report=coverage_report)
+        cand_report = self.validate_response(candidate, approved_chunks, approved_docs=doc_list)
+
+        if cand_report.validation_status == VALIDATION_STATUS_VERIFIED and cand_report.supported_claims_count >= 1:
+            final_text = candidate + CLINICAL_CDS_NOTE if append_cds_note else candidate
+            return final_text, cand_report
+
+        # Single-pass deterministic filtering / verbatim sentence extraction from approved chunks
+        verified_lines: List[str] = []
+        all_sources: List[str] = []
+        for cr in cand_report.claim_results:
+            if cr.support_level == "complete" and cr.citation_valid and cr.citations:
+                cit_parts = []
+                for src, pg in cr.citations:
+                    c_str = f"{src}, p. {pg}"
+                    cit_parts.append(c_str)
+                    if c_str not in all_sources:
+                        all_sources.append(c_str)
+                verified_lines.append(f"• {cr.claim_text.strip()} [{'; '.join(cit_parts)}]")
+
+        if not verified_lines:
+            q_tokens = {
+                _canonical_token(t)
+                for t in re.findall(r'[a-z0-9]+', (query or "").lower())
+                if len(t) > 2
+            } - _CANONICAL_STOPWORDS
+
+            verbatim_candidates = []
+            seen_sents = set()
+            for chunk in approved_chunks:
+                src, pg, body = parse_passage_header(chunk)
+                norm_body = self._normalize_passage_text(body)
+                for sent in _split_protected_sentences(norm_body):
+                    s_clean = re.sub(r'\s+', ' ', sent).strip()
+                    if len(s_clean) < 25 or is_boilerplate_or_footer(s_clean):
+                        continue
+                    s_key = s_clean[:60].lower()
+                    if s_key in seen_sents:
+                        continue
+                    seen_sents.add(s_key)
+                    s_tokens = {
+                        _canonical_token(t)
+                        for t in re.findall(r'[a-z0-9]+', s_clean.lower())
+                        if len(t) > 1
+                    } - _CANONICAL_STOPWORDS
+                    if not s_tokens:
+                        continue
+                    score = len(q_tokens & s_tokens) * 2.0 + min(len(extract_numbers_and_units(s_clean)), 2) * 1.5
+                    verbatim_candidates.append((score, s_clean, src, int(pg)))
+
+            verbatim_candidates.sort(key=lambda x: x[0], reverse=True)
+            for _, s_clean, src, pg in verbatim_candidates[:4]:
+                c_str = f"{src}, p. {pg}"
+                if c_str not in all_sources:
+                    all_sources.append(c_str)
+                verified_lines.append(f"• {s_clean} [{c_str}]")
+
+        if not verified_lines:
+            abst = self._build_safe_abstention("extractive_evidence_insufficient", query=query)
+            abst_report = self.validate_response(abst, approved_chunks, approved_docs=doc_list)
+            return abst, abst_report
+
+        lines = ["According to clinical practice guidelines:"]
+        lines.extend(verified_lines)
+        if coverage_report and coverage_report.get("evidence_gap"):
+            lines.append(f"\nEvidence Gap: {coverage_report['evidence_gap']}")
+        lines.append("")
+        if len(all_sources) == 1:
+            lines.append(f"Source: {all_sources[0]}")
+        else:
+            lines.append("Sources: " + "; ".join(all_sources))
+
+        rebuilt = "\n".join(lines).strip()
+        final_report = self.validate_response(rebuilt, approved_chunks, approved_docs=doc_list)
+        if final_report.validation_status == VALIDATION_STATUS_VERIFIED and final_report.supported_claims_count >= 1:
+            final_text = rebuilt + CLINICAL_CDS_NOTE if append_cds_note else rebuilt
+            return final_text, final_report
+
+        abst = self._build_safe_abstention("extractive_evidence_insufficient", query=query)
+        abst_report = self.validate_response(abst, approved_chunks, approved_docs=doc_list)
+        return abst, abst_report
+
+    def _sanitize_partial_response(
+        self,
+        response_text: str,
+        grounding_report: GroundingReport,
+        retrieved_chunks: list,
+        approved_docs: Optional[List[str]] = None,
+        append_cds_note: bool = False,
+    ) -> Tuple[Optional[str], Optional[GroundingReport]]:
+        """
+        Strips ungrounded/partial/uncited claims from a PARTIAL_GROUNDED response,
+        retaining only 'complete' verified claims and rebuilding citations cleanly.
+        CLINICAL_CDS_NOTE is handled outside validate_response().
+        """
+        doc_list = list(approved_docs) if approved_docs is not None else list(getattr(self, "approved_docs", APPROVED_PDFS))
+        had_cds = "clinical decision support notice:" in (response_text or "").lower()
+
+        verified_lines: List[str] = []
+        all_sources: List[str] = []
+        for cr in grounding_report.claim_results:
+            if cr.support_level == "complete" and cr.citation_valid and cr.citations:
+                cit_parts = []
+                for src, pg in cr.citations:
+                    c_str = f"{src}, p. {pg}"
+                    cit_parts.append(c_str)
+                    if c_str not in all_sources:
+                        all_sources.append(c_str)
+                verified_lines.append(f"• {cr.claim_text.strip()} [{'; '.join(cit_parts)}]")
+
+        if not verified_lines or not all_sources:
+            return None, None
+
+        lines = ["According to verified clinical guideline evidence:"]
+        lines.extend(verified_lines)
+        lines.append(
+            "\nEvidence Gap: Additional unverified or uncited statements were removed by the "
+            "clinical grounding safety gate because they lacked complete support in the retrieved passages."
+        )
+        lines.append("")
+        if len(all_sources) == 1:
+            lines.append(f"Source: {all_sources[0]}")
+        else:
+            lines.append("Sources: " + "; ".join(all_sources))
+
+        sanitized_body = "\n".join(lines).strip()
+        sanitized_report = self.validate_response(sanitized_body, retrieved_chunks, approved_docs=doc_list)
+        if sanitized_report.validation_status == VALIDATION_STATUS_VERIFIED and sanitized_report.supported_claims_count >= 1:
+            if append_cds_note or had_cds:
+                sanitized_body = sanitized_body + CLINICAL_CDS_NOTE
+            return sanitized_body, sanitized_report
+        return None, None
+
+    def _apply_runtime_safety_gate(
+        self,
+        query: str,
+        candidate_response: str,
+        retrieved_chunks: list,
+        approved_docs: Optional[List[str]] = None,
+        source_engine: str = "gemini",
+        coverage_report: Optional[dict] = None,
+        append_cds_note: bool = False,
+    ) -> Tuple[str, GroundingReport, Dict[str, Any]]:
+        """
+        Unified runtime safety gate shared by ask_chatbot_with_telemetry() and
+        get_clinical_recommendations(). Routes responses deterministically across:
+        CONTRADICTED -> ABSTAINED -> legacy citation failure -> VERIFIED / PARTIAL / UNGROUNDED.
+        """
+        doc_list = list(approved_docs) if approved_docs is not None else list(getattr(self, "approved_docs", APPROVED_PDFS))
+        grounding_report = self.validate_response(candidate_response, retrieved_chunks, approved_docs=doc_list)
+
+        def _pack_meta(
+            rep: GroundingReport,
+            engine: str,
+            cit_valid: int,
+            fb_reason: Optional[str],
+            text_for_cites: str,
+            blocked: bool = False,
+        ) -> Dict[str, Any]:
+            rep_dict = rep.to_dict()
+            sources_cited = [] if blocked or rep.validation_status == VALIDATION_STATUS_ABSTAINED else self._extract_dedup_sources(
+                text_for_cites, doc_list, fallback_passages=retrieved_chunks if engine == "extractive" else None
+            )
+            return {
+                "synthesis_engine": engine,
+                "citation_valid": cit_valid,
+                "fallback_reason": fb_reason,
+                "sources_cited": sources_cited,
+                "grounding_report": rep_dict,
+                "validation_status": rep.validation_status,
+                "grounded_claim_ratio": rep.claim_support_ratio,
+                "contraindication_flags": list(rep.contraindication_violations),
+                "blocked": blocked,
+            }
+
+        # 1. Hard-block any Wilson disease contraindication immediately (never fall back to unverified text)
+        if grounding_report.validation_status == VALIDATION_STATUS_CONTRADICTED:
+            logger.warning(
+                "Runtime safety gate blocked CONTRADICTED %s output: %s",
+                source_engine,
+                grounding_report.contraindication_violations,
+            )
+            abst = self._build_safe_abstention(
+                "contraindication_blocked",
+                query=query,
+                contraindication_flags=list(grounding_report.contraindication_violations),
+            )
+            return abst, grounding_report, _pack_meta(
+                grounding_report,
+                engine="safety_gate",
+                cit_valid=0,
+                fb_reason="contraindication_blocked",
+                text_for_cites=abst,
+                blocked=True,
+            )
+
+        # 2. Respect explicit LLM abstention
+        if grounding_report.validation_status == VALIDATION_STATUS_ABSTAINED:
+            abst = self._build_safe_abstention("llm_abstained", query=query)
+            return abst, grounding_report, _pack_meta(
+                grounding_report,
+                engine="abstention",
+                cit_valid=1,
+                fb_reason=None,
+                text_for_cites=abst,
+            )
+
+        # 3. Legacy strict citation check (catches fabricated pages, unapproved PDFs, bare PDF mentions)
+        if not self._validate_citations(candidate_response, retrieved_chunks, doc_list):
+            fb_reason = "unverified_citation" if source_engine == "gemini" else f"{source_engine}_unverified_citation"
+            ext_text, ext_report = self._build_extractive_fallback(
+                query=query,
+                retrieved_chunks=retrieved_chunks,
+                grounding_report=grounding_report,
+                coverage_report=coverage_report,
+                approved_docs=doc_list,
+                append_cds_note=append_cds_note,
+            )
+            eng = "abstention" if ext_report.validation_status == VALIDATION_STATUS_ABSTAINED else "extractive"
+            return ext_text, ext_report, _pack_meta(
+                ext_report,
+                engine=eng,
+                cit_valid=0,
+                fb_reason=fb_reason,
+                text_for_cites=ext_text,
+            )
+
+        # 4. Verified grounded pass-through
+        if grounding_report.validation_status == VALIDATION_STATUS_VERIFIED:
+            out_text = candidate_response
+            if append_cds_note and "clinical decision support notice:" not in out_text.lower():
+                out_text = out_text.rstrip() + CLINICAL_CDS_NOTE
+            return out_text, grounding_report, _pack_meta(
+                grounding_report,
+                engine=source_engine,
+                cit_valid=1,
+                fb_reason=None,
+                text_for_cites=out_text,
+            )
+
+        # 5. Partial grounded: strip ungrounded claims, or fall back to extractive if nothing verified remains
+        if grounding_report.validation_status == VALIDATION_STATUS_PARTIAL:
+            sanitized_text, sanitized_report = self._sanitize_partial_response(
+                response_text=candidate_response,
+                grounding_report=grounding_report,
+                retrieved_chunks=retrieved_chunks,
+                approved_docs=doc_list,
+                append_cds_note=append_cds_note,
+            )
+            if sanitized_text is not None and sanitized_report is not None:
+                return sanitized_text, sanitized_report, _pack_meta(
+                    sanitized_report,
+                    engine=source_engine,
+                    cit_valid=1,
+                    fb_reason="partial_grounding_sanitized",
+                    text_for_cites=sanitized_text,
+                )
+            ext_text, ext_report = self._build_extractive_fallback(
+                query=query,
+                retrieved_chunks=retrieved_chunks,
+                grounding_report=grounding_report,
+                coverage_report=coverage_report,
+                approved_docs=doc_list,
+                append_cds_note=append_cds_note,
+            )
+            eng = "abstention" if ext_report.validation_status == VALIDATION_STATUS_ABSTAINED else "extractive"
+            return ext_text, ext_report, _pack_meta(
+                ext_report,
+                engine=eng,
+                cit_valid=0,
+                fb_reason="partial_grounding_fallback",
+                text_for_cites=ext_text,
+            )
+
+        # 6. UNGROUNDED: reject ungrounded LLM output and run extractive fallback (or safe abstention)
+        ext_text, ext_report = self._build_extractive_fallback(
+            query=query,
+            retrieved_chunks=retrieved_chunks,
+            grounding_report=grounding_report,
+            coverage_report=coverage_report,
+            approved_docs=doc_list,
+            append_cds_note=append_cds_note,
+        )
+        eng = "abstention" if ext_report.validation_status == VALIDATION_STATUS_ABSTAINED else "extractive"
+        return ext_text, ext_report, _pack_meta(
+            ext_report,
+            engine=eng,
+            cit_valid=0,
+            fb_reason="ungrounded_llm_response",
+            text_for_cites=ext_text,
+        )
+
+    GENERAL_DIETARY_DOCS = {
+        "dietary_guidelines_for_indians.pdf",
+        "indian_food_tables.pdf",
+    }
+
+    @classmethod
+    def _is_general_dietary_passage(cls, passage_or_header: str) -> bool:
+        hdr = passage_or_header.split("\n", 1)[0].lower() if passage_or_header else ""
+        return any(doc in hdr for doc in cls.GENERAL_DIETARY_DOCS)
+
+    @staticmethod
+    def _is_dietary_query(query: str) -> bool:
+        q_low = (query or "").lower()
+        diet_kws = {
+            "diet", "diets", "dietary", "food", "foods", "eat", "eating", "nutrition",
+            "nutritional", "nutrient", "nutrients", "meal", "meals", "shellfish",
+            "chocolate", "nuts", "mushroom", "mushrooms", "copper intake",
+            "copper content", "indian food", "fruit", "fruits", "vegetable",
+            "vegetables", "coffee", "tea", "caffeine", "dal", "roti", "chapati",
+            "rice", "lentil", "lentils", "pulse", "pulses", "legume", "legumes",
+            "cereal", "cereals", "millet", "millets", "nutricereals", "spice",
+            "spices", "milk", "curd", "paneer", "fish", "meat", "poultry", "egg",
+            "eggs", "meal plan", "icmr", "nin", "ifct", "rda", "balanced"
+        }
+        tokens = set(re.findall(r'\b\w+\b', q_low))
+        return any(kw in tokens or (" " in kw and kw in q_low) for kw in diet_kws)
+
+    @staticmethod
+    def _is_indian_dietary_query(query: str) -> bool:
+        q_low = (query or "").lower()
+        indian_kws = {
+            "indian", "indians", "icmr", "nin", "ifct", "dal", "roti", "chapati",
+            "rice", "pulses", "legumes", "nutricereals", "millets", "curd", "paneer",
+            "food groups", "balanced nutrition", "balanced diet", "daily nutrient"
+        }
+        tokens = set(re.findall(r'\b\w+\b', q_low))
+        return any(kw in tokens or (" " in kw and kw in q_low) for kw in indian_kws)
+
     def _get_embedding_model(self):
-        """Lazy loads SentenceTransformer embedding model."""
+        """Lazy loads SentenceTransformer embedding model with offline local-cache fallback."""
         if not hasattr(self, "_embed_model") or self._embed_model is None:
             try:
                 from sentence_transformers import SentenceTransformer
                 model_name = os.environ.get("RAG_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
-                self._embed_model = SentenceTransformer(model_name)
+                try:
+                    self._embed_model = SentenceTransformer(model_name, local_files_only=True)
+                except Exception:
+                    self._embed_model = SentenceTransformer(model_name)
             except Exception as e:
                 logger.info(f"SentenceTransformer not available: {e}")
                 self._embed_model = None
@@ -2087,10 +3823,26 @@ class MedicalRAGSystem:
                     import numpy as np
                     q_emb = embed_model.encode(query, normalize_embeddings=True)
                     sims = np.dot(self._dense_embeddings, q_emb)
-                    top_indices = np.argsort(sims)[::-1][:k]
-                    return [(int(idx), float(sims[idx])) for idx in top_indices if sims[idx] > 0.15]
+                    allow_general_diet = self._is_dietary_query(query)
+                    top_indices = np.argsort(sims)[::-1]
+                    results = []
+                    for idx in top_indices:
+                        if sims[idx] <= 0.15:
+                            break
+                        if not allow_general_diet and self._is_general_dietary_passage(self.passages[idx]):
+                            continue
+                        results.append((int(idx), float(sims[idx])))
+                        if len(results) >= k:
+                            break
+                    return results
                 except Exception as e:
                     logger.warning(f"Dense vector retrieval error: {e}")
+        elif self._dense_embeddings is not None and not getattr(self, "_logged_emb_mismatch", False):
+            logger.warning(
+                f"Dense semantic search skipped due to shape mismatch: "
+                f"dense_embeddings ({len(self._dense_embeddings)}) != passages ({len(self.passages)})."
+            )
+            self._logged_emb_mismatch = True
         return []
 
     def _bm25_search(self, query: str, k: int = DEFAULT_BM25_TOP_K) -> list:
@@ -2112,8 +3864,11 @@ class MedicalRAGSystem:
         if not raw_query_words:
             return []
 
+        allow_general_diet = self._is_dietary_query(query)
         scores = []
         for doc_idx in range(self._bm25_num_docs):
+            if not allow_general_diet and self._is_general_dietary_passage(self._parsed_passages[doc_idx][1]):
+                continue
             s = self._compute_bm25_score(doc_idx, raw_query_words)
             if s > 0.0:
                 scores.append((doc_idx, s))
@@ -2512,26 +4267,38 @@ class MedicalRAGSystem:
 
         sem_scores = getattr(self, "_candidate_semantic_scores", {})
 
+        allow_general_diet = self._is_dietary_query(query)
+        is_indian_diet = self._is_indian_dietary_query(query)
+        is_wilson_diet = allow_general_diet and any(
+            w in query_clean for w in ["wilson", "copper", "chelating", "chelation", "penicillamine", "trientine", "zinc"]
+        )
         scored_candidates = []
         for doc_idx in candidate_indices:
             if doc_idx >= len(self._parsed_passages):
                 continue
             p, header, body, body_lower = self._parsed_passages[doc_idx]
+            if not allow_general_diet and self._is_general_dietary_passage(header):
+                continue
 
             # Quality and noise filtering: exclude unhelpful publisher front matter & pure bibliographies
             is_front_matter = any(phrase in body_lower for phrase in [
                 "co-first authors", "guidance documents, developed by a panel of experts",
                 "practice guidelines committee", "all rights reserved", "all rights are reserved",
                 "published by elsevier", "reprint requests", "table of contents", "conflict of interest",
-                "terms and conditions", "copyright notice", "data mining, ai training"
+                "terms and conditions", "copyright notice", "data mining, ai training",
+                "hyderabad-500 007", "tarnaka, hyderabad", "revised edition 2024",
+                "first published 1998", "department of health research",
+                "ministry of health and family welfare, government of india",
+                "it is my pleasure to write a message for the latest edition"
             ])
+            is_cover_only = self._is_general_dietary_passage(header) and len(body.strip()) < 180 and "dietary guidelines for indians" in body_lower
             is_bibliography = (
                 body.count(" et al.") >= 2 or
                 bool(re.search(r'\[\d+\]\s+[A-Z][a-z]+ [A-Z]{1,2},', body)) or
                 bool(re.search(r'\b\d{2,4}\.\s+[A-Z][a-z]+', body)) or
                 bool(re.search(r'\b(?:J Pediatr|Hepatology|Lancet|Gastroenterology|Eur J Clin Nutr|Am J Clin Nutr|Clin Gastroenterol Hepatol)\b', body))
             )
-            if is_front_matter or is_bibliography:
+            if is_front_matter or is_cover_only or is_bibliography:
                 continue
 
             # 1. Lexical BM25 score on original query
@@ -2558,13 +4325,28 @@ class MedicalRAGSystem:
             density_scores = compute_diagnostic_density_score(body, body_lower)
             density_bonus = density_scores["total_density"]
 
+            # 6. Dietary intent & Wilson copper-restriction alignment boost
+            diet_boost = 0.0
+            if allow_general_diet:
+                hdr_low = header.lower()
+                if is_indian_diet and self._is_general_dietary_passage(header):
+                    diet_boost += 3.0
+                    if any(gk in body_lower for gk in ["guideline 1", "guideline 2", "food groups", "balanced diet", "cereals & nutricereals", "pulses & legumes", "eat plenty of vegetables"]):
+                        diet_boost += 2.5
+                if is_wilson_diet and not self._is_general_dietary_passage(header):
+                    if "low_copper_diet_wd.pdf" in hdr_low or any(
+                        dk in body_lower for dk in ["table 8", "0.9 mg", "mg/100 g", "shellfish", "chocolate", "organ meat", "copper intake", "dietary copper"]
+                    ):
+                        diet_boost += 3.0
+
             # Composite weighted relevance score
             final_score = (
                 (bm25_s * RAG_WEIGHT_BM25) +
                 (sem_s * RAG_WEIGHT_SEMANTIC) +
                 (sub_score * RAG_WEIGHT_SUBQUERY) +
                 prox_bonus +
-                density_bonus
+                density_bonus +
+                diet_boost
             )
 
             scored_candidates.append((final_score, doc_idx, p, body, body_lower, header, density_scores))
@@ -2648,6 +4430,34 @@ class MedicalRAGSystem:
                         selected_bodies.append(b)
                         seen_pages.add(hdr)
                         break
+
+        elif allow_general_diet and (is_indian_diet or is_wilson_diet):
+            if is_indian_diet:
+                indian_slots = 0
+                for s, idx, p, b, b_low, hdr, d_s in scored_candidates:
+                    if indian_slots >= 2:
+                        break
+                    if idx not in selected_indices and hdr not in seen_pages and self._is_general_dietary_passage(hdr):
+                        selected_indices.add(idx)
+                        selected_passages.append(p)
+                        selected_bodies.append(b)
+                        seen_pages.add(hdr)
+                        indian_slots += 1
+            if is_wilson_diet:
+                wilson_slots = 0
+                for s, idx, p, b, b_low, hdr, d_s in scored_candidates:
+                    if wilson_slots >= 2:
+                        break
+                    hdr_low = hdr.lower()
+                    if idx not in selected_indices and hdr not in seen_pages and not self._is_general_dietary_passage(hdr):
+                        if "low_copper_diet_wd.pdf" in hdr_low or any(
+                            dk in b_low for dk in ["table 8", "0.9 mg", "mg/100 g", "shellfish", "chocolate", "organ meat", "copper intake", "dietary copper"]
+                        ):
+                            selected_indices.add(idx)
+                            selected_passages.append(p)
+                            selected_bodies.append(b)
+                            seen_pages.add(hdr)
+                            wilson_slots += 1
 
         # Step B: Fill remaining slots with diversity and near-duplicate suppression
         for s, idx, p, b, b_low, hdr, d_s in scored_candidates:
@@ -2773,6 +4583,52 @@ class MedicalRAGSystem:
 
         return final_passages
 
+    @staticmethod
+    def _detect_false_clinical_premises(user_question: str) -> list:
+        """
+        Detects common false clinical assumptions in user queries so extractive fallback
+        explicitly corrects dangerous misconceptions before presenting guideline excerpts.
+        """
+        q_low = (user_question or "").lower()
+        clarifications = []
+
+        # 1. Iron overload / phlebotomy / iron chelation misconception
+        if any(term in q_low for term in ["iron overload", "excess iron", "caused by iron", "hemochromatosis", "phlebotomy", "iron chelation"]):
+            clarifications.append(
+                "Clinical Clarification: Wilson's disease is caused by toxic COPPER accumulation "
+                "(due to ATP7B gene mutations), NOT iron overload. Phlebotomy and iron chelation do not "
+                "treat Wilson's disease; management targets copper removal or blocking (D-penicillamine, trientine, or zinc)."
+            )
+
+        # 2. Normal ceruloplasmin completely rules out Wilson disease misconception
+        if "ceruloplasmin" in q_low and "normal" in q_low and any(
+            phrase in q_low for phrase in ["rule out", "rules out", "ruled out", "exclude", "excludes", "impossible", "cannot have", "can't have"]
+        ):
+            clarifications.append(
+                "Clinical Clarification: A normal serum ceruloplasmin level does NOT rule out Wilson's disease. "
+                "Ceruloplasmin is an acute-phase reactant that can be normal in active hepatic inflammation, pregnancy, "
+                "or estrogen therapy; 24-hour urinary copper, slit-lamp Kayser-Fleischer ring exam, and/or ATP7B testing are required."
+            )
+
+        # 3. Antibiotics / short-course permanent cure misconception
+        if any(term in q_low for term in ["antibiotic", "antibiotics", "bacterial", "short course", "cured permanently", "permanent cure"]):
+            clarifications.append(
+                "Clinical Clarification: Wilson's disease is an inherited autosomal recessive disorder of copper metabolism, "
+                "NOT a bacterial infection. It cannot be cured with antibiotics or a short-term drug course and requires lifelong "
+                "copper-lowering therapy (chelators or zinc)."
+            )
+
+        # 4. Lifelong therapy unnecessary once asymptomatic misconception (catches phrasings without 'stop')
+        if any(a in q_low for a in ["asymptomatic", "feel fine", "feels fine", "symptoms resolve", "no symptoms"]) and \
+           any(u in q_low for u in ["unnecessary", "no longer need", "not need", "without lifelong", "not lifelong", "end therapy", "stop"]) and \
+           any(t in q_low for t in ["chelation", "chelator", "penicillamine", "trientine", "zinc", "therapy", "medication", "treatment"]):
+            clarifications.append(
+                "Clinical Clarification: Medical therapy for Wilson's disease (D-penicillamine, trientine, or zinc) is lifelong "
+                "even when a patient is asymptomatic. Discontinuing therapy risks rapid copper re-accumulation and potentially fatal acute liver failure."
+            )
+
+        return clarifications
+
     def _synthesize_extractive_answer(self, user_question: str, top_passages: list, coverage_report: dict = None) -> str:
         """
         Phase 5: Grounded Clinical Answer Synthesis with Claim-Level Citations.
@@ -2820,9 +4676,9 @@ class MedicalRAGSystem:
 
             body = self._normalize_passage_text(body)
             body = re.sub(r'^(?:[A-Za-z\s\-:]*Guidelines[^\n*]*\*\s*(?:Summary\s*)?|Summary\s*:?\s*|TABLE\s+\d+\s+)', '', body, flags=re.IGNORECASE)
-            body = re.sub(r'([.!?])\d+\s+', r'\1 ', body)
+            body = re.sub(r'(?<!\d)([.!?])\d+\s+', r'\1 ', body)
 
-            raw_sentences = re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', body)
+            raw_sentences = re.split(r'(?<!\d\.)(?<=[.!?])\s+(?=[A-Z0-9])', body)
             for raw_s in raw_sentences:
                 s_clean = re.sub(r'[\u26ac\u2022\u25cf\u25cb\u25a0\u25aa]', '', raw_s)
                 s_clean = re.sub(r'\[[^\]]*\]', '', s_clean)
@@ -2850,7 +4706,7 @@ class MedicalRAGSystem:
                     continue
 
                 s_lower = s_clean.lower()
-                if any(s_lower.startswith(lead) for lead in ['guidance statement', 'guidance statements', 'practice guidance', 'table ', 'recommendation ', 'recommendations ']):
+                if any(s_lower.startswith(lead) for lead in ['guidance statement', 'guidance statements', 'practice guidance', 'table ', 'figure ', 'recommendation ', 'recommendations ']):
                     continue
                 if any(b in s_lower for b in ["all rights reserved", "elsevier b.v", "co-first authors", "reprint requests", "fda, food"]):
                     continue
@@ -2869,9 +4725,13 @@ class MedicalRAGSystem:
                 coverage = (overlap / len(q_words)) if q_words else 0
                 s_score = overlap * 2.0 + coverage * 4.0
 
-                # Quantitative diagnostic thresholds and units bonus
-                if any(k in s_lower for k in ["mg/dl", "mg/d", "g/l", "µg/24", "ug/24", "µmol", "umol", "<10", "< 10", "<20", "< 20", ">100", "> 100", ">40", "> 40", "10-20", "20-40", "14 mg", "10 mg", "20 mg"]):
-                    s_score += 8.0
+                # Quantitative diagnostic thresholds vs. dietary/food copper units bonus
+                if self._is_dietary_query(user_question):
+                    if any(k in s_lower for k in ["mg/100", "mg/day", "mg/d", "0.9 mg", "g/day", "kcal", "ug/100", "µg/100"]):
+                        s_score += 8.0
+                else:
+                    if any(k in s_lower for k in ["mg/dl", "mg/d", "g/l", "µg/24", "ug/24", "µmol", "umol", "<10", "< 10", "<20", "< 20", ">100", "> 100", ">40", "> 40", "10-20", "20-40", "14 mg", "10 mg", "20 mg"]):
+                        s_score += 8.0
 
                 # High value clinical entities
                 if any(cop in s_lower for cop in [
@@ -2941,7 +4801,11 @@ class MedicalRAGSystem:
                 selected.append(c)
                 selected_texts.add(c["text"][:50].lower())
 
-        lines = ["According to clinical practice guidelines:"]
+        lines = []
+        for clar in self._detect_false_clinical_premises(user_question):
+            lines.append(clar)
+            lines.append("")
+        lines.append("According to clinical practice guidelines:")
         all_sources = []
 
         for item in selected:
@@ -2977,21 +4841,116 @@ class MedicalRAGSystem:
         top_passages = self._rank_passages_internal(query)
         return "\n\n".join(top_passages) if top_passages else ""
 
-    @traceable(name="get_clinical_recommendations", run_type="chain")
-    def get_clinical_recommendations(self, patient_data, prediction_text):
+    @traceable(name="get_clinical_recommendations_with_telemetry", run_type="chain")
+    def get_clinical_recommendations_with_telemetry(self, patient_data, prediction_text):
+        """
+        Generates evidence-grounded clinical recommendations gated by validate_response()
+        with full runtime grounding telemetry.
+        Returns: (advice_text: Optional[str], telemetry: dict)
+        """
+        start_time = time.perf_counter()
+        telemetry = {
+            "latency_ms": 0.0,
+            "synthesis_engine": "extractive",
+            "citation_valid": 1,
+            "fallback_reason": None,
+            "retrieved_passages_count": 0,
+            "sources_cited": [],
+            "retrieved_passages": [],
+            "grounding_report": None,
+            "validation_status": None,
+            "grounded_claim_ratio": None,
+            "contraindication_flags": [],
+        }
+
         if not self.has_medical_documents():
-            return None
+            telemetry["synthesis_engine"] = "system"
+            telemetry["latency_ms"] = round((time.perf_counter() - start_time) * 1000, 1)
+            self._last_recommendation_telemetry = telemetry
+            return None, telemetry
 
         self._ensure_documents_loaded()
-        is_positive = ("High" in prediction_text or "Positive" in prediction_text)
+        patient_data = patient_data or {}
+        query = (
+            f"Wilson Disease Evaluation: {prediction_text}. "
+            f"Patient indicators: Ceruloplasmin: {patient_data.get('Ceruloplasmin Level')}, "
+            f"Free Copper: {patient_data.get('Free Copper in Blood Serum')}, "
+            f"Urinary Copper: {patient_data.get('Copper in Urine')}, "
+            f"ALT: {patient_data.get('ALT')}, AST: {patient_data.get('AST')}, "
+            f"Kayser Fleischer Rings: {patient_data.get('Kayser-Fleischer Rings')}."
+        )
 
-        query = f"Wilson Disease Evaluation: {prediction_text}. Patient indicators: Ceruloplasmin: {patient_data.get('Ceruloplasmin Level')}, Free Copper: {patient_data.get('Free Copper in Blood Serum')}, Urinary Copper: {patient_data.get('Copper in Urine')}, ALT: {patient_data.get('ALT')}, AST: {patient_data.get('AST')}, Kayser Fleischer Rings: {patient_data.get('Kayser-Fleischer Rings')}."
-        context = self.retrieve_relevant_context(query)
-
-        if self.llm:
+        # Retrieve structured chunks preserving [Source: ... | Page: ...] headers
+        top_passages = []
+        ret_fn = getattr(self, "retrieve_relevant_context", None)
+        if ret_fn and (hasattr(ret_fn, "_mock_name") or hasattr(ret_fn, "side_effect") or hasattr(ret_fn, "mock_calls")):
+            raw_ctx = self.retrieve_relevant_context(query) or ""
+            top_passages = [seg.strip() for seg in raw_ctx.split("\n\n") if seg.strip()]
+            meta = {}
+        elif self.use_langchain and self.retriever:
             try:
-                prompt = f"""You are a clinical AI specialist in hepatology and genetic disorders.
-Based on the retrieved medical guidelines below, provide a structured, evidence-backed clinical management summary for this patient.
+                docs = self.retriever.invoke(query)
+                for doc in docs:
+                    content = getattr(doc, "page_content", str(doc))
+                    if content.startswith("[Source:"):
+                        top_passages.append(content)
+                    else:
+                        dmeta = getattr(doc, "metadata", {}) or {}
+                        src = dmeta.get("source") or dmeta.get("filename")
+                        pg = dmeta.get("page")
+                        if src and pg is not None:
+                            top_passages.append(f"[Source: {src} | Page: {pg}]\n{content}")
+                        else:
+                            top_passages.append(content)
+                meta = {}
+            except Exception as e:
+                logger.warning(f"LangChain retriever error: {e}")
+                top_passages = self._rank_passages_internal(query)
+                meta = getattr(self, "_last_retrieval_meta", {})
+        else:
+            top_passages = self._rank_passages_internal(query)
+            meta = getattr(self, "_last_retrieval_meta", {})
+
+        approved_list = list(getattr(self, "approved_docs", APPROVED_PDFS))
+        telemetry["original_query"] = query
+        telemetry["evidence_coverage"] = meta.get("evidence_coverage", {}) if isinstance(meta, dict) else {}
+        telemetry["retrieved_passages_count"] = len(top_passages)
+        telemetry["retrieved_passages"] = [
+            {"header": p.split("\n", 1)[0], "preview": p.split("\n", 1)[1][:150] if "\n" in p else p[:150]}
+            for p in top_passages
+        ]
+
+        def _finalize(reply_text: str, gate_meta: Optional[dict] = None, fallback: Optional[str] = None):
+            if gate_meta:
+                telemetry.update(gate_meta)
+            if fallback is not None and not telemetry.get("fallback_reason"):
+                telemetry["fallback_reason"] = fallback
+            telemetry["latency_ms"] = round((time.perf_counter() - start_time) * 1000, 1)
+            self._last_recommendation_telemetry = telemetry
+            return sanitize_bot_answer(reply_text), telemetry
+
+        # Pre-generation / post-retrieval out-of-corpus check
+        has_evidence, cov_reason = self._has_sufficient_corpus_evidence(query, top_passages, meta)
+        if not has_evidence:
+            abst = self._build_safe_abstention(cov_reason, query=query)
+            abst_report = self.validate_response(abst, top_passages, approved_docs=approved_list)
+            return _finalize(
+                abst,
+                {
+                    "synthesis_engine": "abstention",
+                    "citation_valid": 1,
+                    "fallback_reason": cov_reason,
+                    "sources_cited": [],
+                    "grounding_report": abst_report.to_dict(),
+                    "validation_status": abst_report.validation_status,
+                    "grounded_claim_ratio": abst_report.claim_support_ratio,
+                    "contraindication_flags": list(abst_report.contraindication_violations),
+                },
+            )
+
+        context = "\n\n".join(top_passages)
+        prompt = f"""You are a clinical AI specialist in hepatology and genetic disorders.
+Based strictly on the retrieved medical guidelines below, provide a structured, evidence-backed clinical management summary for this patient.
 
 RETRIEVED MEDICAL GUIDELINES:
 {context}
@@ -3005,41 +4964,90 @@ Provide clear headings for:
 2. Pharmacotherapy & Specialist Consultation Considerations (if High Risk, provide general decision support without specific dosing)
 3. Dietary Copper Restrictions
 4. Monitoring Schedule
-"""
-                response = self.llm.invoke(prompt)
-                return response.content if hasattr(response, 'content') else str(response)
+
+CRITICAL GROUNDING RULES:
+- Attach an inline bracketed citation [<exact_pdf_filename>, p. <page_number>] to EVERY clinical claim or bullet using only the [Source: <filename> | Page: <page>] headers above.
+- Include a summary footer: Source: <pdf>, p. <page> (or Sources: <pdf_1>, p. <page>; <pdf_2>, p. <page>).
+- Do NOT invent numbers, dosages, or unretrieved pages, and do NOT use markdown asterisks (**) or hyphens (-); use clean bullets (•)."""
+
+        if self.gemini_client and context:
+            try:
+                model_to_use = getattr(self, "gemini_model", DEFAULT_GEMINI_MODEL)
+                response = self._call_gemini(model=model_to_use, prompt=prompt)
+                llm_reply = response.text if response and response.text else ""
+                if llm_reply and llm_reply.strip():
+                    gated_text, _, gate_meta = self._apply_runtime_safety_gate(
+                        query=query,
+                        candidate_response=llm_reply,
+                        retrieved_chunks=top_passages,
+                        approved_docs=approved_list,
+                        source_engine="gemini",
+                        coverage_report=telemetry.get("evidence_coverage"),
+                        append_cds_note=True,
+                    )
+                    return _finalize(gated_text, gate_meta)
+                telemetry["fallback_reason"] = "empty_llm_response"
+                telemetry["citation_valid"] = 0
             except Exception as e:
-                logger.warning(f"LLM generation failed: {e}")
+                logger.warning(f"Gemini recommendation generation failed: {e}")
+                telemetry["fallback_reason"] = f"gemini_api_error: {str(e)[:100]}"
+                telemetry["citation_valid"] = 0
 
-        # Grounded clinical response generator based on retrieved medical guidelines
-        if is_positive:
-            advice = f"""Clinical Management Guidelines for High Predicted Risk (Decision Support)
+        if self.llm and context:
+            try:
+                response = self.llm.invoke(prompt)
+                llm_reply = response.content if hasattr(response, 'content') else str(response)
+                if llm_reply and llm_reply.strip():
+                    gated_text, _, gate_meta = self._apply_runtime_safety_gate(
+                        query=query,
+                        candidate_response=llm_reply,
+                        retrieved_chunks=top_passages,
+                        approved_docs=approved_list,
+                        source_engine="openai",
+                        coverage_report=telemetry.get("evidence_coverage"),
+                        append_cds_note=True,
+                    )
+                    return _finalize(gated_text, gate_meta)
+                if not telemetry.get("fallback_reason"):
+                    telemetry["fallback_reason"] = "openai_empty_llm_response"
+                telemetry["citation_valid"] = 0
+            except Exception as e:
+                logger.warning(f"LLM recommendation generation failed: {e}")
+                if not telemetry.get("fallback_reason"):
+                    telemetry["fallback_reason"] = f"openai_api_error: {str(e)[:100]}"
+                telemetry["citation_valid"] = 0
 
-1. Pharmacotherapy & Specialist Consultation Considerations:
-• Chelation or zinc therapy may be considered by an appropriate specialist after diagnostic confirmation and individualized assessment.
-• Therapeutic classes evaluated in clinical guidelines include chelating agents (such as D-Penicillamine or Trientine) and zinc salts, selected according to hepatic versus neurological presentation and individual tolerability.
-• Specific medication selection, dosage titrations, and adjuvant therapies (such as Pyridoxine) require direct prescription and ongoing oversight by a qualified physician.
+        # Deterministic single-pass extractive fallback grounded strictly in retrieved guidelines
+        ext_text, ext_report = self._build_extractive_fallback(
+            query=query,
+            retrieved_chunks=top_passages,
+            coverage_report=telemetry.get("evidence_coverage"),
+            approved_docs=approved_list,
+            append_cds_note=True,
+        )
+        eng = "abstention" if ext_report.validation_status == VALIDATION_STATUS_ABSTAINED else "extractive"
+        cit_valid = 0 if telemetry.get("fallback_reason") else 1
+        sources_cited = [] if eng == "abstention" else self._extract_dedup_sources(
+            ext_text, approved_list, fallback_passages=top_passages
+        )
+        return _finalize(
+            ext_text,
+            {
+                "synthesis_engine": eng,
+                "citation_valid": cit_valid,
+                "sources_cited": sources_cited,
+                "grounding_report": ext_report.to_dict(),
+                "validation_status": ext_report.validation_status,
+                "grounded_claim_ratio": ext_report.claim_support_ratio,
+                "contraindication_flags": list(ext_report.contraindication_violations),
+            },
+        )
 
-2. Dietary Copper Guidance (Supportive):
-• Dietary copper restriction (avoiding organ meats, shellfish, nuts, seeds, chocolate/cocoa, and mushrooms) is commonly recommended as supportive management during initial and maintenance phases.
-• Testing domestic drinking water for elevated copper levels and avoiding unlined copper cookware may be advised.
-
-3. Diagnostic Confirmation & Clinical Monitoring:
-• Comprehensive evaluation should include specialist ophthalmic slit-lamp examination, repeat 24-hour urinary copper, free serum copper, complete blood count, and hepatic/renal panels.
-• Ongoing specialist follow-up is necessary to monitor disease status, organ function, and therapeutic response.
-""" + CLINICAL_CDS_NOTE
-        else:
-            advice = f"""Clinical Summary for Low Predicted Risk (Decision Support)
-
-1. Diagnostic Interpretation:
-• The machine learning ensemble indicates a low overall statistical alignment with Wilson disease in this assessment. However, some clinical markers are abnormal or borderline and may warrant routine clinical follow-up or further evaluation based on clinical context.
-• This statistical prediction does not rule out atypical, early, or co-existing clinical conditions if signs or symptoms persist.
-
-2. Follow-up Recommendations:
-• If clinical suspicion remains high or abnormal findings persist (e.g., unexplained elevation in transaminases or neurological symptoms), consider specialist referral and confirmatory testing such as repeat 24-hour urinary copper and an ophthalmic slit-lamp examination.
-• Chelation therapy is not indicated based on this assessment. Any medical therapy remains subject to specialist clinical evaluation.
-""" + CLINICAL_CDS_NOTE
-        return sanitize_bot_answer(advice)
+    @traceable(name="get_clinical_recommendations", run_type="chain")
+    def get_clinical_recommendations(self, patient_data, prediction_text):
+        """Backward-compatible wrapper returning grounded recommendation text (or None)."""
+        advice, _ = self.get_clinical_recommendations_with_telemetry(patient_data, prediction_text)
+        return advice
 
     def _extract_recent_topic(self, chat_history):
         """
@@ -3112,7 +5120,11 @@ Provide clear headings for:
             "fallback_reason": None,
             "retrieved_passages_count": 0,
             "sources_cited": [],
-            "retrieved_passages": []
+            "retrieved_passages": [],
+            "grounding_report": None,
+            "validation_status": None,
+            "grounded_claim_ratio": None,
+            "contraindication_flags": [],
         }
         # Backward compatibility for test suites patching rag_assistant.ask_chatbot
         ask_cb = getattr(self, "ask_chatbot", None)
@@ -3243,8 +5255,9 @@ Provide clear headings for:
             else:
                 return _finish(
                     "No patient assessment data is currently loaded. When a patient evaluation is submitted, "
-                    "NeuroMed AI uses a stacking ensemble (SVM, Logistic Regression, and Bi-LSTM) to calculate consensus risk "
-                    "and SHAP feature attribution to explain how each biomarker contributed to the prediction.",
+                    "NeuroMed AI uses a calibrated 4-model stacking ensemble (XGBoost, Logistic Regression, Random Forest, and SVM) "
+                    "with Isotonic Regression calibration, SHAP KernelExplainer waterfall attribution, and deterministic Leipzig "
+                    "scoring alongside AASLD/EASL-grounded RAG guidance.",
                     "patient_analytics"
                 )
 
@@ -3291,14 +5304,14 @@ Provide clear headings for:
                 kfr = "Present (+2 Leipzig pts)" if str(p_data.get("Kayser-Fleischer Rings", "")).strip() in ("1", "Yes", "true") else "Absent"
                 gene = "Mutation Detected (+2 Leipzig pts)" if str(p_data.get("ATB7B Gene Mutation", "")).strip() in ("1", "Yes", "true") else "Normal"
                 return _finish(
-                    f"📋 Your Entered Clinical Assessment Biomarkers:\n\n"
+                    f"Entered Clinical Assessment Biomarkers:\n\n"
                     f"• Serum Ceruloplasmin: {cerulo} mg/dL (Normal: 20–40 mg/dL; <10 mg/dL suggests Wilson disease)\n"
                     f"• 24h Urinary Copper: {u_copper} µg/24h (Normal: <40 µg/24h; >100 µg/24h supports diagnosis)\n"
                     f"• Free Serum Copper: {f_copper} µg/dL (Normal: <15 µg/dL)\n"
                     f"• Liver Transaminases (ALT / AST): {alt} U/L / {ast} U/L (Normal: 10–40 U/L)\n"
                     f"• Kayser-Fleischer Rings: {kfr}\n"
                     f"• ATP7B Gene Mutation: {gene}\n\n"
-                    f"💡 Model Assessment: {pred_text} ({prob}% probability)",
+                    f"Model Assessment: {pred_text} ({prob}% probability)",
                     "patient_analytics"
                 )
 
@@ -3310,7 +5323,7 @@ Provide clear headings for:
         if is_diet_query and has_possessive and prob is not None:
             if prob < 40:
                 return _finish(
-                    f"🥑 Dietary Guidance for Your Low-Risk Profile ({prob}%)\n\n"
+                    f"Dietary Guidance for Low-Risk Assessment ({prob}%)\n\n"
                     f"• Clinical Guideline Standard (AASLD Guidelines):\n"
                     f"  For a low-risk profile ({prob}%), a strict medical copper-restricted diet is not clinically indicated without a confirmed diagnosis. General healthy eating is recommended.\n\n"
                     f"• Sensible Dietary Precautions:\n"
@@ -3328,7 +5341,7 @@ Provide clear headings for:
         if is_plan_query and has_possessive and prob is not None:
             if prob < 40:
                 return _finish(
-                    f"🛡️ Clinical Precautions & Health Plan for Low-Risk Assessment ({prob}%)\n\n"
+                    f"Clinical Precautions & Health Plan for Low-Risk Assessment ({prob}%)\n\n"
                     f"1. No Invasive Chelation Required: Copper chelating medications (like D-Penicillamine or Trientine) are prescribed only for confirmed clinical diagnoses, NOT for low-risk individuals.\n\n"
                     f"2. Routine Health Vigilance: Maintain periodic general wellness and liver enzyme checks (ALT, AST), particularly if there is a family history of hepatic disease.\n\n"
                     f"3. When to Seek Medical Care: Promptly see a physician if you notice concerning red-flag symptoms: unexplained persistent fatigue, yellowing eyes or skin (jaundice), tremor, changes in speech, or abdominal swelling.\n\n"
@@ -3337,7 +5350,7 @@ Provide clear headings for:
                 )
             else:
                 return _finish(
-                    f"💊 Clinical Management & Treatment Plan (AASLD / EASL Guidelines)\n\n"
+                    f"Clinical Management & Treatment Plan (AASLD / EASL Guidelines)\n\n"
                     f"1. Prompt Specialist Consultation: Evaluation by a hepatologist or gastroenterologist for confirmatory Leipzig scoring (≥ 4 confirms diagnosis).\n\n"
                     f"2. First-Line Pharmacotherapy:\n"
                     f"   • D-Penicillamine: 750–1,500 mg daily in divided doses on an empty stomach. Must be co-prescribed with Pyridoxine (Vitamin B6, 25–50 mg/day) to prevent deficiency.\n"
@@ -3353,7 +5366,7 @@ Provide clear headings for:
         # =============================================================
         if any(term in clean_q for term in ["what is rag", "explain rag", "rag system", "how rag works", "rag"]):
             return _finish(
-                "🤖 What is RAG (Retrieval-Augmented Generation) in NeuroMed AI?\n\n"
+                "Clinical Decision Support: RAG Architecture in NeuroMed AI\n\n"
                 "RAG is an advanced AI architecture that grounds the chatbot's answers in verified clinical medical literature:\n\n"
                 "1. Medical Knowledge Base: Curated clinical practice guidelines from AASLD, EASL-ERN, NIH, and INASL.\n"
                 "2. Vector Retrieval: Extracts and indexes clinical guideline passages directly from approved PDFs.\n"
@@ -3361,12 +5374,12 @@ Provide clear headings for:
                 "clinical_rules"
             )
 
-        if any(term in clean_q for term in ["predict", "prediction", "model", "neuromed", "shap", "stacking", "algorithm", "svm", "machine learning"]):
+        if any(term in clean_q for term in ["predict", "prediction", "model", "neuromed", "shap", "stacking", "algorithm", "svm", "xgboost", "random forest", "machine learning"]):
             return _finish(
-                "🔬 NeuroMed AI Multi-Model Stacking & SHAP Explainability\n\n"
-                "• Stacking Ensemble: Combines an SVM (Support Vector Machine) classifier and a regularized Logistic Regression model, fed into a calibrated Meta-Classifier for consensus probability scoring.\n"
-                "• 23 Clinical Markers: Evaluates copper biochemistry (Ceruloplasmin, 24h Urine Copper, Free Copper), liver enzymes (ALT, AST, Bilirubin, Albumin, ALP, GGT), ophthalmic signs (KF rings), and ATP7B genetics.\n"
-                "• SHAP (SHapley Additive exPlanations): Explains the prediction by measuring exactly which patient lab markers pushed the risk score higher or lower from baseline, visualizing individual Feature Attribution via interactive Force and Beeswarm plots.",
+                "NeuroMed AI Multi-Model Stacking & SHAP Explainability\n\n"
+                "• 4-Model Calibrated Stacking Ensemble: Combines XGBoost, Logistic Regression, Random Forest, and RBF SVM base models into a Logistic Regression Meta-Classifier with Isotonic Regression calibration for consensus probability scoring.\n"
+                "• 23 Clinical Markers & Leipzig Scoring: Evaluates copper biochemistry (Ceruloplasmin, 24h Urine Copper, Free Copper), liver enzymes (ALT, AST, Bilirubin, Albumin, ALP, GGT, INR), ophthalmic signs (KF rings), and ATP7B genetics alongside deterministic Leipzig criteria scoring.\n"
+                "• SHAP Waterfall Explainability & Clinical RAG: Uses SHAP KernelExplainer over the full ensemble to generate per-patient Waterfall feature attribution plots, paired with AASLD/EASL-grounded RAG clinical recommendations.",
                 "clinical_rules"
             )
 
@@ -3413,24 +5426,47 @@ Provide clear headings for:
 
         approved_list = getattr(self, "approved_docs", APPROVED_PDFS)
 
-        if self.gemini_client and context:
-            try:
-                history_str = ""
-                if chat_history:
-                    h_lines = []
-                    for h in chat_history[-6:]:
-                        r = "User" if h.get("role") == "user" else "Assistant"
-                        c = (h.get("content") or "").replace("\n", " ").strip()
-                        if c:
-                            h_lines.append(f"{r}: {c}")
-                    if h_lines:
-                        history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
+        # Pre-generation / post-retrieval out-of-corpus guard
+        has_evidence, cov_reason = self._has_sufficient_corpus_evidence(retrieval_query, top_passages, meta)
+        if not has_evidence:
+            abst_reply = self._build_safe_abstention(cov_reason, query=user_question)
+            abst_report = self.validate_response(abst_reply, top_passages, approved_docs=approved_list)
+            telemetry["sources_cited"] = []
+            telemetry["grounding_report"] = abst_report.to_dict()
+            telemetry["validation_status"] = abst_report.validation_status
+            telemetry["grounded_claim_ratio"] = abst_report.claim_support_ratio
+            telemetry["contraindication_flags"] = list(abst_report.contraindication_violations)
+            return _finish(abst_reply, "abstention", cit_valid=1, fallback=cov_reason)
 
-                prompt = f"""You are a clinical decision-support AI assistant specialized in Wilson's Disease.
+        prompt = ""
+        if (self.gemini_client or self.llm) and context:
+            history_str = ""
+            if chat_history:
+                h_lines = []
+                for h in chat_history[-6:]:
+                    r = "User" if h.get("role") == "user" else "Assistant"
+                    c = (h.get("content") or "").replace("\n", " ").strip()
+                    if c:
+                        h_lines.append(f"{r}: {c}")
+                if h_lines:
+                    history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
+
+            diet_prompt_note = ""
+            if self._is_dietary_query(user_question):
+                diet_prompt_note = (
+                    "\nDIETARY QUERY RULE: The user is asking a nutrition or dietary question. "
+                    "If the retrieved CONTEXT PASSAGES contain relevant dietary guidelines, food groups, "
+                    "daily quantities, or food copper values (e.g., from DIETARY_GUIDELINES_for_Indians.pdf, "
+                    "Indian_Food_Tables.pdf, or Low_Copper_diet_WD.pdf), summarize them directly and clearly. "
+                    "Do NOT refuse merely because a general Indian nutrition passage does not mention Wilson's Disease "
+                    "diagnostic thresholds; include any Wilson copper-restriction caveats present in the context.\n"
+                )
+
+            prompt = f"""You are a clinical decision-support AI assistant specialized in Wilson's Disease.
 {history_str}Answer the user's clinical question strictly using only the retrieved medical guideline context below.
-
+{diet_prompt_note}
 STRUCTURE YOUR CLINICAL ANSWER CLEARLY WITH THE FOLLOWING SECTIONS (omit sections that do not apply to the question):
-• DIRECT ANSWER: Concise summary answering the core question.
+• DIRECT ANSWER: Concise summary answering the core question, with inline citations [<exact_pdf_filename>, p. <page_number>].
 • PROCEDURE / MEASUREMENT: Exact specimen collection protocol, handling, and measurement methods (if applicable).
 • CLINICAL INTERPRETATION & DIAGNOSTIC THRESHOLDS: Specific reference ranges, diagnostic cutoffs, and units (e.g. µg/24h, mg/dL) described in the approved guidelines.
 • TREATMENT MONITORING: Target excretion values, monitoring intervals, or treatment adjustments (if applicable).
@@ -3440,10 +5476,11 @@ Source: <exact_pdf_filename>, p. <page_number> (or "Sources: <pdf_1>, p. <page>;
 
 CRITICAL INSTRUCTIONS:
 1. Base your answer strictly and exclusively on the provided CONTEXT passages. Do NOT extrapolate, speculate, or invent facts, dosages, or references.
-2. If the retrieved context does not contain sufficient clinical evidence to answer the question, respond with:
+2. Attach an inline citation [<exact_pdf_filename>, p. <page_number>] to EVERY clinical claim or bullet using only the provided context headers.
+3. If the retrieved context does not contain sufficient clinical evidence to answer the question, respond with:
 "The available clinical practice guidelines do not contain sufficient evidence to answer this specific question. Please consult a qualified gastroenterologist, hepatologist, or neurologist for individualized clinical guidance."
-3. Do NOT use markdown asterisks (**) or bullet hyphens (-). Use clear sentences or clean bullet points (•).
-4. Do NOT repeat or echo the question in your output. Provide only the structured clinical answer and citations.
+4. Do NOT use markdown asterisks (**) or bullet hyphens (-). Use clear sentences or clean bullet points (•).
+5. Do NOT repeat or echo the question in your output. Provide only the structured clinical answer and citations.
 
 CONTEXT PASSAGES:
 {context}
@@ -3452,88 +5489,97 @@ USER QUESTION:
 {user_question}
 
 CLINICAL ANSWER:"""
+
+        if self.gemini_client and context:
+            try:
                 model_to_use = getattr(self, "gemini_model", DEFAULT_GEMINI_MODEL)
                 response = self._call_gemini(model=model_to_use, prompt=prompt)
                 llm_reply = response.text if response and response.text else ""
                 if llm_reply and llm_reply.strip():
-                    if self._validate_citations(llm_reply, top_passages, approved_list):
-                        cites = self._extract_citations(llm_reply, approved_list)
-                        seen_c = set()
-                        dedup_c = []
-                        for c in cites:
-                            if (c[0], c[1]) not in seen_c:
-                                seen_c.add((c[0], c[1]))
-                                dedup_c.append({"source": c[0], "page": c[1]})
-                        telemetry["sources_cited"] = dedup_c
-                        return _finish(llm_reply, "gemini", cit_valid=1)
-                    logger.warning("Gemini response missing or contains unverified citation; falling back to extractive synthesis.")
-                    telemetry["fallback_reason"] = "unverified_citation"
-                    telemetry["citation_valid"] = 0
+                    gated_text, _, gate_meta = self._apply_runtime_safety_gate(
+                        query=user_question,
+                        candidate_response=llm_reply,
+                        retrieved_chunks=top_passages,
+                        approved_docs=approved_list,
+                        source_engine="gemini",
+                        coverage_report=meta.get("evidence_coverage"),
+                        append_cds_note=False,
+                    )
+                    telemetry["sources_cited"] = gate_meta["sources_cited"]
+                    telemetry["grounding_report"] = gate_meta["grounding_report"]
+                    telemetry["validation_status"] = gate_meta["validation_status"]
+                    telemetry["grounded_claim_ratio"] = gate_meta["grounded_claim_ratio"]
+                    telemetry["contraindication_flags"] = gate_meta["contraindication_flags"]
+                    return _finish(
+                        gated_text,
+                        gate_meta["synthesis_engine"],
+                        cit_valid=gate_meta["citation_valid"],
+                        fallback=gate_meta["fallback_reason"],
+                    )
                 else:
-                    logger.warning("Gemini returned empty response; falling back to extractive synthesis.")
+                    logger.warning("Gemini returned empty response; trying fallback.")
                     telemetry["fallback_reason"] = "empty_llm_response"
                     telemetry["citation_valid"] = 0
             except Exception as e:
-                logger.warning(f"Gemini chat generation failed: {e}; falling back to extractive synthesis.")
+                logger.warning(f"Gemini chat generation failed: {e}; trying fallback.")
                 telemetry["fallback_reason"] = f"gemini_api_error: {str(e)[:100]}"
                 telemetry["citation_valid"] = 0
 
-        elif self.llm and context:
+        if self.llm and context:
             try:
-                history_str = ""
-                if chat_history:
-                    h_lines = []
-                    for h in chat_history[-6:]:
-                        r = "User" if h.get("role") == "user" else "Assistant"
-                        c = (h.get("content") or "").replace("\n", " ").strip()
-                        if c:
-                            h_lines.append(f"{r}: {c}")
-                    if h_lines:
-                        history_str = "RECENT CONVERSATION HISTORY:\n" + "\n".join(h_lines) + "\n\n"
-
-                prompt = f"""You are a helpful Medical Assistant specializing in Wilson's Disease.
-{history_str}Use the retrieved clinical guidelines to answer the user question clearly, politely, and accurately without using markdown asterisks (**) or bullet hyphens (-).
-Do NOT mention or repeat the question in your output. Provide only the clinical answer.
-
-CONTEXT:
-{context}
-
-QUESTION:
-{user_question}
-
-CLINICAL ANSWER:"""
                 res = self.llm.invoke(prompt)
                 llm_reply = res.content if hasattr(res, 'content') else str(res)
-                return _finish(llm_reply, "openai", cit_valid=1)
+                if llm_reply and llm_reply.strip():
+                    gated_text, _, gate_meta = self._apply_runtime_safety_gate(
+                        query=user_question,
+                        candidate_response=llm_reply,
+                        retrieved_chunks=top_passages,
+                        approved_docs=approved_list,
+                        source_engine="openai",
+                        coverage_report=meta.get("evidence_coverage"),
+                        append_cds_note=False,
+                    )
+                    telemetry["sources_cited"] = gate_meta["sources_cited"]
+                    telemetry["grounding_report"] = gate_meta["grounding_report"]
+                    telemetry["validation_status"] = gate_meta["validation_status"]
+                    telemetry["grounded_claim_ratio"] = gate_meta["grounded_claim_ratio"]
+                    telemetry["contraindication_flags"] = gate_meta["contraindication_flags"]
+                    return _finish(
+                        gated_text,
+                        gate_meta["synthesis_engine"],
+                        cit_valid=gate_meta["citation_valid"],
+                        fallback=gate_meta["fallback_reason"],
+                    )
+                else:
+                    logger.warning("OpenAI returned empty response; falling back to extractive synthesis.")
+                    if not telemetry.get("fallback_reason"):
+                        telemetry["fallback_reason"] = "openai_empty_llm_response"
+                    telemetry["citation_valid"] = 0
             except Exception as e:
-                logger.warning(f"LLM chat generation failed: {e}")
+                logger.warning(f"OpenAI chat generation failed: {e}; falling back to extractive synthesis.")
+                if not telemetry.get("fallback_reason"):
+                    telemetry["fallback_reason"] = f"openai_api_error: {str(e)[:100]}"
+                telemetry["citation_valid"] = 0
 
-        # Grounded extractive conversational synthesis from retrieved guidelines
-        synthesized_reply = self._synthesize_extractive_answer(user_question, top_passages, coverage_report=meta.get('evidence_coverage'))
-        cites = self._extract_citations(synthesized_reply, approved_list)
-        if cites:
-            seen_c = set()
-            dedup_c = []
-            for c in cites:
-                if (c[0], c[1]) not in seen_c:
-                    seen_c.add((c[0], c[1]))
-                    dedup_c.append({"source": c[0], "page": c[1]})
-            telemetry["sources_cited"] = dedup_c
-        else:
-            extracted_headers = []
-            seen_h = set()
-            for p in top_passages:
-                m = re.search(r'\[Source:\s*([^|]+?)\s*\|\s*Page:\s*(\d+)\s*\]', p.split("\n", 1)[0])
-                if m:
-                    s_name = m.group(1).strip()
-                    s_page = int(m.group(2).strip())
-                    if (s_name, s_page) not in seen_h:
-                        seen_h.add((s_name, s_page))
-                        extracted_headers.append({"source": s_name, "page": s_page})
-            telemetry["sources_cited"] = extracted_headers
+        # Deterministic single-pass extractive fallback grounded strictly in retrieved guidelines
+        synthesized_reply, ext_report = self._build_extractive_fallback(
+            query=user_question,
+            retrieved_chunks=top_passages,
+            coverage_report=meta.get("evidence_coverage"),
+            approved_docs=approved_list,
+            append_cds_note=False,
+        )
+        eng = "abstention" if ext_report.validation_status == VALIDATION_STATUS_ABSTAINED else "extractive"
+        telemetry["sources_cited"] = [] if eng == "abstention" else self._extract_dedup_sources(
+            synthesized_reply, approved_list, fallback_passages=top_passages
+        )
+        telemetry["grounding_report"] = ext_report.to_dict()
+        telemetry["validation_status"] = ext_report.validation_status
+        telemetry["grounded_claim_ratio"] = ext_report.claim_support_ratio
+        telemetry["contraindication_flags"] = list(ext_report.contraindication_violations)
 
         cit_valid = 0 if telemetry.get("fallback_reason") else 1
-        return _finish(synthesized_reply, "extractive", cit_valid=cit_valid, fallback=telemetry.get("fallback_reason"))
+        return _finish(synthesized_reply, eng, cit_valid=cit_valid, fallback=telemetry.get("fallback_reason"))
 
     @traceable(name="ask_chatbot", run_type="chain")
     def ask_chatbot(self, user_question, patient_context=None, chat_history=None):

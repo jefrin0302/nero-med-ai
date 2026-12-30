@@ -36,6 +36,7 @@ from database import (
     get_recent_rag_queries,
     log_rag_query
 )
+import rag_system as _rag_mod
 from rag_system import (
     MedicalRAGSystem,
     ingest_document,
@@ -53,23 +54,36 @@ class TestRAGMonitorAndGovernance(unittest.TestCase):
     def setUpClass(cls):
         app.config['TESTING'] = True
         app.config['WTF_CSRF_ENABLED'] = False
-        cls._passages_json_path = os.path.join(PERSIST_DIR, "passages.json")
-        cls._orig_json_bytes = None
-        if os.path.exists(cls._passages_json_path):
-            with open(cls._passages_json_path, "rb") as f:
-                cls._orig_json_bytes = f.read()
+        cls._orig_persist_dir = _rag_mod.PERSIST_DIR
+        cls._temp_persist_dir = tempfile.TemporaryDirectory()
+        _rag_mod.PERSIST_DIR = cls._temp_persist_dir.name
+
+        for fname in ("passages.json", "dense_embeddings.npy"):
+            src = os.path.join(cls._orig_persist_dir, fname)
+            if os.path.exists(src):
+                shutil.copy2(src, os.path.join(cls._temp_persist_dir.name, fname))
+
         cls._orig_passages = list(rag_assistant.passages) if hasattr(rag_assistant, "passages") else []
         cls._orig_approved_docs = list(rag_assistant.approved_docs) if hasattr(rag_assistant, "approved_docs") else []
+        cls._orig_dense_embeddings = (
+            rag_assistant._dense_embeddings.copy()
+            if getattr(rag_assistant, "_dense_embeddings", None) is not None
+            else None
+        )
 
     @classmethod
     def tearDownClass(cls):
-        if cls._orig_json_bytes is not None:
-            with open(cls._passages_json_path, "wb") as f:
-                f.write(cls._orig_json_bytes)
+        _rag_mod.PERSIST_DIR = cls._orig_persist_dir
         rag_assistant.passages = list(cls._orig_passages)
         rag_assistant.approved_docs = list(cls._orig_approved_docs)
         if hasattr(rag_assistant, "_load_clinical_passages"):
             rag_assistant._load_clinical_passages()
+        rag_assistant._dense_embeddings = (
+            cls._orig_dense_embeddings.copy()
+            if cls._orig_dense_embeddings is not None
+            else None
+        )
+        cls._temp_persist_dir.cleanup()
         # Clean up any test files in medical_docs or medical_docs/pending
         for test_file in ["Pediatric_Trientine_Protocol.txt", "Test_Protocol.txt", "Hospital_Protocol.txt", "Unique_Protocol.txt", "Unverified_Protocol.txt"]:
             prod_path = os.path.join("medical_docs", test_file)
